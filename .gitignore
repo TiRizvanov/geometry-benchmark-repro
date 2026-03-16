@@ -1,0 +1,18 @@
+# R artifacts
+.Rhistory
+.RData
+.Ruserdata
+
+# Outputs
+outputs/*
+!outputs/.gitkeep
+
+# renv local caches/libraries (do not commit)
+.renv_paths/
+renv/library/
+renv_staging_lib/
+
+# IDE
+.Rproj.user/
+.vscode/
+.DS_Store

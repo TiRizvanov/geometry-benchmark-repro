@@ -33,7 +33,10 @@ label_map <- c(
   deckgl_query_direct_custom_decoder = "Direct + decoder",
   deckgl_query_st_aswkb = "Query ST_AsWKB",
   deckgl_arrow_file_geoarrow = "Arrow file",
-  deckgl_geoparquet_file = "GeoParquet file"
+  deckgl_geoparquet_file = "GeoParquet file",
+  deckgl_geoarrow_wkb = "GeoArrow WKB",
+  deckgl_geoarrow_polygon2d = "GeoArrow Polygon2D",
+  deckgl_geoarrow_wkb_direct = "GeoArrow WKB (direct)"
 )
 
 phase_levels <- c(
@@ -80,7 +83,7 @@ p_stack <- ggplot(
   aes(x = factor(n_polygons), y = pmax(ms, 0), fill = phase)
 ) +
   geom_col(position = position_stack(reverse = TRUE)) +
-  facet_wrap(~approach_label, scales = "free_y") +
+  facet_wrap(~approach_label) +
   labs(
     x = "Number of polygons",
     y = "Mean phase time (ms)",
@@ -96,6 +99,31 @@ ggsave(
   plot = p_stack,
   width = 11,
   height = 7,
+  dpi = 300
+)
+
+p_compare <- ggplot(
+  phase_long,
+  aes(x = approach_label, y = pmax(ms, 0), fill = phase)
+) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  facet_wrap(~paste0("n = ", scales::comma(n_polygons)), scales = "free_x") +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "Mean phase time (ms)",
+    title = "Phase breakdown by method",
+    subtitle = "All approaches compared at each polygon count"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "top") +
+  guides(fill = guide_legend(reverse = FALSE))
+
+ggsave(
+  filename = file.path(out_dir, "geometry4_breakdown_compare_methods.png"),
+  plot = p_compare,
+  width = 12,
+  height = 8,
   dpi = 300
 )
 

@@ -47,7 +47,10 @@ label_map <- c(
   deckgl_query_direct_custom_decoder = "Direct query + custom decoder",
   deckgl_query_st_aswkb = "Query ST_AsWKB + deck.gl",
   deckgl_arrow_file_geoarrow = "Arrow IPC file + GeoArrow layer",
-  deckgl_geoparquet_file = "GeoParquet file + GeoArrow layer"
+  deckgl_geoparquet_file = "GeoParquet file + GeoArrow layer",
+  deckgl_geoarrow_wkb = "GeoArrow WKB",
+  deckgl_geoarrow_polygon2d = "GeoArrow Polygon2D",
+  deckgl_geoarrow_wkb_direct = "GeoArrow WKB (direct)"
 )
 
 summary_ci <- summary_ci %>%

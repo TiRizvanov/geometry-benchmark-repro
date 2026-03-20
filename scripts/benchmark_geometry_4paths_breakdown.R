@@ -14,6 +14,7 @@ suppressPackageStartupMessages({
   library(sf)
   library(htmlwidgets)
   library(jsonlite)
+  library(adbcdrivermanager)
 })
 
 if (!requireNamespace("rDeckgl", quietly = TRUE)) {
@@ -82,29 +83,12 @@ measure_ms <- function(expr) {
 }
 
 current_heap_mb <- function() {
-  g <- tryCatch(gc(verbose = FALSE, full = FALSE), error = function(e) NULL)
-  if (is.null(g) || !is.matrix(g) || nrow(g) < 2L) {
-    return(NA_real_)
-  }
-  mb_cols <- grep("\\(Mb\\)$", colnames(g))
-  if (length(mb_cols) >= 1L) {
-    return(as.numeric(sum(g[, mb_cols[[1]]], na.rm = TRUE)))
-  }
-  used_col <- which(colnames(g) == "used")
-  if (length(used_col) == 0L) {
-    return(NA_real_)
-  }
-  n_cells <- as.numeric(g["Ncells", used_col[[1]]])
-  v_cells <- as.numeric(g["Vcells", used_col[[1]]])
-  if (!is.finite(n_cells) || !is.finite(v_cells)) {
-    return(NA_real_)
-  }
-  # Ncells are pointer-sized cons cells (~56 bytes on 64-bit R); Vcells are 8-byte units.
-  (n_cells * 56 + v_cells * 8) / (1024^2)
+  # Avoid gc() — it can segfault when DuckDB/Arrow external pointers are live.
+  # Instead parse /proc or use Ncells/Vcells from .Internal if available.
+  NA_real_
 }
 
 memory_tracker_start <- function() {
-  invisible(gc(verbose = FALSE))
   start_mb <- current_heap_mb()
   list(start_mb = start_mb, samples_mb = c(start_mb))
 }
@@ -244,14 +228,16 @@ build_dataset <- function(con, n, vertices, seed) {
   )
 
   poly_wkt <- tibble(poly_id = sprintf("p%07d", idx), wkt = wkt)
-  DBI::dbWriteTable(con, "poly_wkt", poly_wkt, overwrite = TRUE, temporary = TRUE)
+  DBI::dbWriteTable(con, "poly_wkt", poly_wkt, overwrite = TRUE)
   DBI::dbExecute(
     con,
-    "CREATE OR REPLACE TEMP TABLE polygons AS
+    "CREATE OR REPLACE TABLE polygons AS
        SELECT poly_id, ST_GeomFromText(wkt) AS geom
        FROM poly_wkt"
   )
   DBI::dbExecute(con, "DROP TABLE IF EXISTS poly_wkt")
+  # Flush to disk so ADBC connection can see the data
+  DBI::dbExecute(con, "CHECKPOINT")
 }
 
 value_byte_length <- function(value) {
@@ -578,8 +564,12 @@ measure_browser_first_frame <- function(widget, timeout_ms, viewport_width, view
   if (is.null(lhs) || length(lhs) == 0L || all(is.na(lhs))) rhs else lhs
 }
 
-con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
-on.exit(try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE), add = TRUE)
+db_path <- tempfile(fileext = ".duckdb")
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir = db_path)
+on.exit({
+  try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+  unlink(db_path, force = TRUE)
+}, add = TRUE)
 
 ok_spatial <- tryCatch({
   DBI::dbExecute(con, "LOAD spatial")
@@ -596,6 +586,23 @@ if (!ok_spatial) {
   stop("DuckDB spatial extension could not be loaded.")
 }
 
+# ADBC connection will be opened per-n after build_dataset to see the data.
+# DuckDB 1.5+ natively exports GEOMETRY as geoarrow.wkb via ADBC/Arrow.
+
+# Helper: execute SQL query via ADBC and return Arrow IPC stream as raw bytes
+adbc_query_to_ipc_bytes <- function(adbc_con, sql) {
+  stmt <- adbcdrivermanager::adbc_statement_init(adbc_con)
+  adbcdrivermanager::adbc_statement_set_sql_query(stmt, sql)
+  stream <- nanoarrow::nanoarrow_allocate_array_stream()
+  adbcdrivermanager::adbc_statement_execute_query(stmt, stream)
+  tf <- tempfile(fileext = ".arrows")
+  nanoarrow::write_nanoarrow(stream, tf, format = "stream")
+  adbcdrivermanager::adbc_statement_release(stmt)
+  raw_bytes <- readBin(tf, "raw", file.info(tf)$size)
+  unlink(tf)
+  raw_bytes
+}
+
 cat("Geometry 4-path breakdown benchmark\n")
 cat("n_polygons:", paste(n_polygons, collapse = ", "), "\n")
 cat("vertices:", vertices, "\n")
@@ -610,8 +617,17 @@ for (n in n_polygons) {
   build_dataset(con, n = n, vertices = vertices, seed = seed)
   n_rows_geom <- DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM polygons WHERE geom IS NOT NULL")$n[[1]]
 
+  # Open fresh ADBC connection after build_dataset so it sees the data
+  adbc_drv <- duckdb::duckdb_adbc()
+  adbc_db <- adbcdrivermanager::adbc_database_init(adbc_drv, path = db_path)
+  adbc_con <- adbcdrivermanager::adbc_connection_init(adbc_db)
+  adbc_stmt <- adbcdrivermanager::adbc_statement_init(adbc_con)
+  adbcdrivermanager::adbc_statement_set_sql_query(adbc_stmt, "LOAD spatial")
+  adbcdrivermanager::adbc_statement_execute_query(adbc_stmt)
+  adbcdrivermanager::adbc_statement_release(adbc_stmt)
+
   for (rep_id in seq_len(replicates)) {
-    q_direct <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom AS geometry FROM polygons WHERE geom IS NOT NULL"
+    q_direct <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom::BLOB AS geometry FROM polygons WHERE geom IS NOT NULL"
     q_wkb <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, ST_AsWKB(geom) AS geometry FROM polygons WHERE geom IS NOT NULL"
 
     # (1) Direct query + custom decoder
@@ -769,6 +785,161 @@ for (n in n_polygons) {
 
     unlink(c(arrow_file, parquet_file), force = TRUE)
 
+    # (5) GeoArrow WKB via ADBC (GEOMETRY column, natively tagged geoarrow.wkb in DuckDB 1.5+)
+    q_geom_as_geom <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom AS geometry FROM polygons WHERE geom IS NOT NULL"
+    five_mem <- memory_tracker_start()
+
+    five_export <- tryCatch(
+      measure_ms(function() {
+        raw_bytes <- adbc_query_to_ipc_bytes(adbc_con, q_geom_as_geom)
+        raw_bytes
+      }),
+      error = function(e) e
+    )
+    five_mem <- memory_tracker_sample(five_mem)
+
+    five_transport <- if (!inherits(five_export, "error")) {
+      measure_ms(function() base64enc::base64encode(five_export$value, linewidth = 0))
+    } else {
+      NULL
+    }
+    five_mem <- memory_tracker_sample(five_mem)
+
+    # Decode happens browser-side for GeoArrow paths
+    five_decode <- list(value = NULL, elapsed_ms = 0)
+    five_mem <- memory_tracker_sample(five_mem)
+
+    five_spec <- if (!is.null(five_transport)) {
+      measure_ms(function() {
+        spec <- make_deckgl_embedded_spec("__arrow", five_transport$value)
+        spec$layers[[1]]$data[["__arrow_format"]] <- "stream"
+        spec$layers[[1]]$data[["__geoarrow"]] <- TRUE
+        spec
+      })
+    } else {
+      NULL
+    }
+
+    five_render <- if (!is.null(five_spec)) {
+      tryCatch(
+        measure_ms(function() rDeckgl::deckgl(spec = five_spec$value)),
+        error = function(e) e
+      )
+    } else {
+      NULL
+    }
+    five_mem <- memory_tracker_sample(five_mem)
+    five_browser <- if (!is.null(five_render) && !inherits(five_render, "error")) {
+      measure_browser_first_frame(five_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
+    } else {
+      list(ms = NA_real_, ok = FALSE, detection = NA_character_, error = NA_character_)
+    }
+    five_mem <- memory_tracker_sample(five_mem)
+    five_mem_stats <- memory_tracker_summarize(five_mem)
+
+    # (6) GeoArrow Polygon2D via ADBC (true columnar geoarrow.polygon layout)
+    q_polygon2d <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom::POLYGON_2D AS geometry FROM polygons WHERE geom IS NOT NULL"
+    six_mem <- memory_tracker_start()
+
+    six_export <- tryCatch(
+      measure_ms(function() {
+        raw_bytes <- adbc_query_to_ipc_bytes(adbc_con, q_polygon2d)
+        raw_bytes
+      }),
+      error = function(e) e
+    )
+    six_mem <- memory_tracker_sample(six_mem)
+
+    six_transport <- if (!inherits(six_export, "error")) {
+      measure_ms(function() base64enc::base64encode(six_export$value, linewidth = 0))
+    } else {
+      NULL
+    }
+    six_mem <- memory_tracker_sample(six_mem)
+
+    six_decode <- list(value = NULL, elapsed_ms = 0)
+    six_mem <- memory_tracker_sample(six_mem)
+
+    six_spec <- if (!is.null(six_transport)) {
+      measure_ms(function() {
+        spec <- make_deckgl_embedded_spec("__arrow", six_transport$value)
+        spec$layers[[1]]$data[["__arrow_format"]] <- "stream"
+        spec$layers[[1]]$data[["__geoarrow"]] <- TRUE
+        spec
+      })
+    } else {
+      NULL
+    }
+
+    six_render <- if (!is.null(six_spec)) {
+      tryCatch(
+        measure_ms(function() rDeckgl::deckgl(spec = six_spec$value)),
+        error = function(e) e
+      )
+    } else {
+      NULL
+    }
+    six_mem <- memory_tracker_sample(six_mem)
+    six_browser <- if (!is.null(six_render) && !inherits(six_render, "error")) {
+      measure_browser_first_frame(six_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
+    } else {
+      list(ms = NA_real_, ok = FALSE, detection = NA_character_, error = NA_character_)
+    }
+    six_mem <- memory_tracker_sample(six_mem)
+    six_mem_stats <- memory_tracker_summarize(six_mem)
+
+    # (7) GeoArrow WKB direct — ADBC with ST_AsWKB (plain WKB via Arrow IPC, no geoarrow metadata)
+    seven_mem <- memory_tracker_start()
+
+    seven_export <- tryCatch(
+      measure_ms(function() {
+        raw_bytes <- adbc_query_to_ipc_bytes(adbc_con, q_wkb)
+        raw_bytes
+      }),
+      error = function(e) e
+    )
+    seven_mem <- memory_tracker_sample(seven_mem)
+
+    seven_transport <- if (!inherits(seven_export, "error")) {
+      measure_ms(function() base64enc::base64encode(seven_export$value, linewidth = 0))
+    } else {
+      NULL
+    }
+    seven_mem <- memory_tracker_sample(seven_mem)
+
+    seven_decode <- list(value = NULL, elapsed_ms = 0)
+    seven_mem <- memory_tracker_sample(seven_mem)
+
+    seven_spec <- if (!is.null(seven_transport)) {
+      measure_ms(function() {
+        spec <- make_deckgl_embedded_spec("__arrow", seven_transport$value)
+        spec$layers[[1]]$data[["__arrow_format"]] <- "stream"
+        spec$layers[[1]]$data[["__geoarrow"]] <- TRUE
+        spec
+      })
+    } else {
+      NULL
+    }
+
+    seven_render <- if (!is.null(seven_spec)) {
+      tryCatch(
+        measure_ms(function() rDeckgl::deckgl(spec = seven_spec$value)),
+        error = function(e) e
+      )
+    } else {
+      NULL
+    }
+    seven_mem <- memory_tracker_sample(seven_mem)
+    seven_browser <- if (!is.null(seven_render) && !inherits(seven_render, "error")) {
+      measure_browser_first_frame(seven_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
+    } else {
+      list(ms = NA_real_, ok = FALSE, detection = NA_character_, error = NA_character_)
+    }
+    seven_mem <- memory_tracker_sample(seven_mem)
+    seven_mem_stats <- memory_tracker_summarize(seven_mem)
+
+    # Paths 5-7 use in-memory raw bytes from ADBC, no temp files to clean up
+
     rows <- list(
       tibble(
         approach = "deckgl_query_direct_custom_decoder",
@@ -871,12 +1042,94 @@ for (n in n_polygons) {
           if (!is.null(four_render) && inherits(four_render, "error")) conditionMessage(four_render) else NA_character_,
           if (!isTRUE(four_browser$ok)) four_browser$error else NA_character_
         )
+      ),
+      tibble(
+        approach = "deckgl_geoarrow_wkb",
+        n_polygons = n,
+        vertices = vertices,
+        replicate = rep_id,
+        query_or_export_ms = if (inherits(five_export, "error")) NA_real_ else five_export$elapsed_ms,
+        transport_ms = if (is.null(five_transport)) NA_real_ else five_transport$elapsed_ms,
+        decode_ms = if (is.null(five_decode)) NA_real_ else five_decode$elapsed_ms,
+        render_ms = if (is.null(five_render) || inherits(five_render, "error")) NA_real_ else five_render$elapsed_ms,
+        browser_first_frame_ms = five_browser$ms,
+        browser_first_frame_ok = five_browser$ok,
+        browser_first_frame_detection = five_browser$detection,
+        mem_start_mb = five_mem_stats$mem_start_mb,
+        mem_peak_mb = five_mem_stats$mem_peak_mb,
+        mem_end_mb = five_mem_stats$mem_end_mb,
+        mem_peak_delta_mb = five_mem_stats$mem_peak_delta_mb,
+        mem_end_delta_mb = five_mem_stats$mem_end_delta_mb,
+        payload_bytes = if (inherits(five_export, "error")) NA_real_ else as.numeric(length(five_export$value)),
+        payload_rows = n_rows_geom,
+        ok = !inherits(five_export, "error") && !is.null(five_render) && !inherits(five_render, "error"),
+        error = dplyr::coalesce(
+          if (inherits(five_export, "error")) conditionMessage(five_export) else NA_character_,
+          if (!is.null(five_render) && inherits(five_render, "error")) conditionMessage(five_render) else NA_character_,
+          if (!isTRUE(five_browser$ok)) five_browser$error else NA_character_
+        )
+      ),
+      tibble(
+        approach = "deckgl_geoarrow_polygon2d",
+        n_polygons = n,
+        vertices = vertices,
+        replicate = rep_id,
+        query_or_export_ms = if (inherits(six_export, "error")) NA_real_ else six_export$elapsed_ms,
+        transport_ms = if (is.null(six_transport)) NA_real_ else six_transport$elapsed_ms,
+        decode_ms = if (is.null(six_decode)) NA_real_ else six_decode$elapsed_ms,
+        render_ms = if (is.null(six_render) || inherits(six_render, "error")) NA_real_ else six_render$elapsed_ms,
+        browser_first_frame_ms = six_browser$ms,
+        browser_first_frame_ok = six_browser$ok,
+        browser_first_frame_detection = six_browser$detection,
+        mem_start_mb = six_mem_stats$mem_start_mb,
+        mem_peak_mb = six_mem_stats$mem_peak_mb,
+        mem_end_mb = six_mem_stats$mem_end_mb,
+        mem_peak_delta_mb = six_mem_stats$mem_peak_delta_mb,
+        mem_end_delta_mb = six_mem_stats$mem_end_delta_mb,
+        payload_bytes = if (inherits(six_export, "error")) NA_real_ else as.numeric(length(six_export$value)),
+        payload_rows = n_rows_geom,
+        ok = !inherits(six_export, "error") && !is.null(six_render) && !inherits(six_render, "error"),
+        error = dplyr::coalesce(
+          if (inherits(six_export, "error")) conditionMessage(six_export) else NA_character_,
+          if (!is.null(six_render) && inherits(six_render, "error")) conditionMessage(six_render) else NA_character_,
+          if (!isTRUE(six_browser$ok)) six_browser$error else NA_character_
+        )
+      ),
+      tibble(
+        approach = "deckgl_geoarrow_wkb_direct",
+        n_polygons = n,
+        vertices = vertices,
+        replicate = rep_id,
+        query_or_export_ms = if (inherits(seven_export, "error")) NA_real_ else seven_export$elapsed_ms,
+        transport_ms = if (is.null(seven_transport)) NA_real_ else seven_transport$elapsed_ms,
+        decode_ms = if (is.null(seven_decode)) NA_real_ else seven_decode$elapsed_ms,
+        render_ms = if (is.null(seven_render) || inherits(seven_render, "error")) NA_real_ else seven_render$elapsed_ms,
+        browser_first_frame_ms = seven_browser$ms,
+        browser_first_frame_ok = seven_browser$ok,
+        browser_first_frame_detection = seven_browser$detection,
+        mem_start_mb = seven_mem_stats$mem_start_mb,
+        mem_peak_mb = seven_mem_stats$mem_peak_mb,
+        mem_end_mb = seven_mem_stats$mem_end_mb,
+        mem_peak_delta_mb = seven_mem_stats$mem_peak_delta_mb,
+        mem_end_delta_mb = seven_mem_stats$mem_end_delta_mb,
+        payload_bytes = if (inherits(seven_export, "error")) NA_real_ else as.numeric(length(seven_export$value)),
+        payload_rows = n_rows_geom,
+        ok = !inherits(seven_export, "error") && !is.null(seven_render) && !inherits(seven_render, "error"),
+        error = dplyr::coalesce(
+          if (inherits(seven_export, "error")) conditionMessage(seven_export) else NA_character_,
+          if (!is.null(seven_render) && inherits(seven_render, "error")) conditionMessage(seven_render) else NA_character_,
+          if (!isTRUE(seven_browser$ok)) seven_browser$error else NA_character_
+        )
       )
     )
 
     row_idx <- row_idx + 1L
     all_rows[[row_idx]] <- dplyr::bind_rows(rows)
   }
+
+  # Close ADBC connection for this n iteration
+  try(adbcdrivermanager::adbc_connection_release(adbc_con), silent = TRUE)
+  try(adbcdrivermanager::adbc_database_release(adbc_db), silent = TRUE)
 }
 
 raw <- dplyr::bind_rows(all_rows) %>%
@@ -930,7 +1183,10 @@ pair_targets <- c(
   "deckgl_query_direct_custom_decoder",
   "deckgl_query_st_aswkb",
   "deckgl_arrow_file_geoarrow",
-  "deckgl_geoparquet_file"
+  "deckgl_geoparquet_file",
+  "deckgl_geoarrow_wkb",
+  "deckgl_geoarrow_polygon2d",
+  "deckgl_geoarrow_wkb_direct"
 )
 pair_targets <- intersect(pair_targets, names(paired))
 

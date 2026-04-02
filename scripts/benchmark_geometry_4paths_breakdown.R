@@ -621,6 +621,15 @@ for (n in n_polygons) {
   adbc_drv <- duckdb::duckdb_adbc()
   adbc_db <- adbcdrivermanager::adbc_database_init(adbc_drv, path = db_path)
   adbc_con <- adbcdrivermanager::adbc_connection_init(adbc_db)
+  # ADBC may use a different extension directory than the DBI connection (~/.duckdb vs R package path).
+  # INSTALL ensures spatial exists where this connection resolves extensions.
+  adbc_stmt_install <- adbcdrivermanager::adbc_statement_init(adbc_con)
+  adbcdrivermanager::adbc_statement_set_sql_query(adbc_stmt_install, "INSTALL spatial")
+  tryCatch(
+    adbcdrivermanager::adbc_statement_execute_query(adbc_stmt_install),
+    error = function(e) invisible(NULL)
+  )
+  adbcdrivermanager::adbc_statement_release(adbc_stmt_install)
   adbc_stmt <- adbcdrivermanager::adbc_statement_init(adbc_con)
   adbcdrivermanager::adbc_statement_set_sql_query(adbc_stmt, "LOAD spatial")
   adbcdrivermanager::adbc_statement_execute_query(adbc_stmt)

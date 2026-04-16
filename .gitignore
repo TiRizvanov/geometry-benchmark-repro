@@ -6,6 +6,8 @@
 # Outputs
 outputs/*
 !outputs/.gitkeep
+benchmarks/**/outputs*/
+benchmarks/**/outputs_*/
 
 # renv local caches/libraries (do not commit)
 .renv_paths/
@@ -16,3 +18,10 @@ renv_staging_lib/
 .Rproj.user/
 .vscode/
 .DS_Store
+
+# Local benchmark scratch/debug artifacts
+benchmarks/point_backends/tmp_fps/
+benchmarks/point_backends/test_*.html
+benchmarks/point_backends/test_*_files/
+benchmarks/point_backends/debug_*.mjs
+benchmarks/point_backends/test_*.R

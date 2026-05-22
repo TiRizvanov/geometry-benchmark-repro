@@ -1,14 +1,14 @@
 #!/usr/bin/env Rscript
 #
-# FPS benchmark v2: no artificial caps, drop when FPS < 10
-# =========================================================
+# FPS benchmark v3: forced interaction cycles with explicit redraw verification
+# ============================================================================
 #
 # After measuring at each n_points, a backend is dropped for larger n
 # when its median FPS (across replicates at that n) is below 10.
 #
 # Usage:
 #   Rscript benchmarks/point_backends/benchmark_fps.R \
-#     --replicates=1 --fps-nframes=30 --timeout=300 \
+#     --replicates=5 --fps-nframes=30 --timeout=300 \
 #     --out=benchmarks/point_backends/outputs_fps
 
 suppressPackageStartupMessages({ library(dplyr) })
@@ -25,8 +25,16 @@ pa <- function(flag, default) {
   sub(key, "", hit[[1]], fixed = TRUE)
 }
 
+pa_any <- function(flags, default) {
+  for (flag in flags) {
+    value <- pa(flag, NA_character_)
+    if (!is.na(value)) return(value)
+  }
+  default
+}
+
 replicates   <- as.integer(pa("replicates", "1"))
-fps_nframes <- as.integer(pa("fps-nframes", "30"))
+fps_nframes <- as.integer(pa_any(c("fps-nframes", "frames"), "30"))
 timeout_sec  <- as.numeric(pa("timeout", "300"))
 out_dir      <- pa("out", "benchmarks/point_backends/outputs_fps")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
@@ -41,8 +49,14 @@ stopifnot("measure_fps.mjs not found" = file.exists(fps_script))
 has_pkg <- function(p) requireNamespace(p, quietly = TRUE)
 tmp_dir <- tempdir()
 
-all_n <- c(1000L, 5000L, 10000L, 50000L, 100000L, 250000L, 500000L,
-           1000000L, 5000000L, 10000000L)
+all_n <- as.integer(strsplit(
+  pa(
+    "n",
+    "1000,5000,10000,50000,100000,250000,500000,1000000,5000000,10000000"
+  ),
+  ",",
+  fixed = TRUE
+)[[1]])
 
 # ── Widget builders (plotly configured for scroll-zoom + pan) ────────────
 builders <- list()
@@ -219,20 +233,21 @@ summary_fps <- raw %>%
   group_by(method, n_points) %>%
   summarise(
     n_rep = dplyr::n(),
-    median_fps = median(median_fps),
-    mean_fps_all = mean(mean_fps),
-    sd_fps = stats::sd(mean_fps),
+    mean_fps = mean(mean_fps, na.rm = TRUE),
+    median_fps = median(median_fps, na.rm = TRUE),
+    mean_p5_fps = mean(p5_fps, na.rm = TRUE),
+    sd_fps = stats::sd(mean_fps, na.rm = TRUE),
     ci95 = if (dplyr::n() > 1L) {
-      stats::qt(0.975, df = dplyr::n() - 1L) * stats::sd(mean_fps) / sqrt(dplyr::n())
+      stats::qt(0.975, df = dplyr::n() - 1L) * stats::sd(mean_fps, na.rm = TRUE) / sqrt(dplyr::n())
     } else {
       NA_real_
     },
-    ci_lo = mean(mean_fps) - ci95,
-    ci_hi = mean(mean_fps) + ci95,
+    ci_lo = mean_fps - ci95,
+    ci_hi = mean_fps + ci95,
     .groups = "drop"
   )
 
 readr::write_csv(summary_fps, file.path(out_dir, "fps_summary.csv"))
 
 cat("\nFPS benchmark completed.\n")
-print(summary_fps %>% select(method, n_points, n_rep, median_fps, mean_fps_all), n = 60)
+print(summary_fps %>% select(method, n_points, n_rep, mean_fps, median_fps, mean_p5_fps), n = 60)

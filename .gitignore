@@ -25,3 +25,5 @@ benchmarks/point_backends/test_*.html
 benchmarks/point_backends/test_*_files/
 benchmarks/point_backends/debug_*.mjs
 benchmarks/point_backends/test_*.R
+node_modules
+node_modules/

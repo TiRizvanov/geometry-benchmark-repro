@@ -1,7 +1,11 @@
 # Visualization Benchmark Reproducibility
 
 Reproducible benchmark scripts for the manuscript:
-**"rDeckgl and rMosaic: scalable R interfaces for web-native visualization of large biological point and polygon data"**
+**"dbVisuals: hardware-accelerated and interactive visualizations for spatial omics in R"**
+
+The two rendering backends benchmarked here are released on CRAN:
+[rDeckgl](https://cran.r-project.org/package=rDeckgl) and
+[rMosaic](https://cran.r-project.org/package=rMosaic).
 
 ## Repository Structure
 
@@ -46,11 +50,13 @@ install.packages("renv")
 renv::restore()
 ```
 
-If `rDeckgl` is in a private GitHub repo:
+`renv.lock` pins the exact package versions used for the published numbers,
+including `rDeckgl` and `rMosaic` at the commits current when the benchmarks
+were run. To benchmark the released CRAN versions instead, install them
+directly:
 
 ```r
-Sys.setenv(GITHUB_PAT = "<your_token>")
-renv::restore()
+install.packages(c("rDeckgl", "rMosaic"))
 ```
 
 ## Benchmarks
@@ -69,6 +75,28 @@ Rscript benchmarks/point_backends/plot_benchmark_results.R \
   --in=benchmarks/point_backends/outputs
 ```
 
+### 1b. Startup-time Figure Benchmark (Figure 1C of the manuscript)
+
+Measures end-to-end time from the R call to visible marks, extending the point
+counts to 5M for `ggplot2` and `rDeckgl`. This is the run plotted as Figure 1C
+and the source of every point-rendering time quoted in the manuscript.
+
+Backend upper limits, set because the SVG and browser-local paths become
+impractical beyond them: `plotly_svg` and Mosaic SVG 50K, Mosaic Raster 500K,
+`plotly_webgl` 1M, `ggplot2` and `rDeckgl` 5M.
+
+```bash
+npm install playwright
+npx playwright install chromium
+
+Rscript benchmarks/point_backends/benchmark_figures.R \
+  --replicates=5 --timeout=120 --browser-timeout=120000 \
+  --out=benchmarks/point_backends/outputs_figures
+```
+
+The published `outputs_figures/figures_raw.csv` has five replicates up to
+100,000 points and seven above it, because the large conditions were re-run.
+
 ### 2. Geometry Approach Comparison
 
 Compares four polygon rendering strategies: deck.gl query-direct, deck.gl ST_AsWKB, Mosaic WKB-hex, and Mosaic GeoJSON legacy.
@@ -85,7 +113,7 @@ Rscript benchmarks/geometry_approaches/plot_geometry_benchmark_results.R \
 
 ### 3. GeoArrow Pipeline Breakdown
 
-Extended benchmark comparing six GeoArrow-based geometry transfer strategies with phase-level breakdown (query/export, transport, decode, render setup).
+Extended benchmark comparing seven geometry transfer strategies -- three GeoArrow paths, two query-based paths and two file-based paths -- with phase-level breakdown (query/export, transport, decode, render setup). This is the run reported in the manuscript.
 
 ```bash
 Rscript benchmarks/geometry_geoarrow/benchmark_geometry_4paths_breakdown.R \
@@ -131,6 +159,7 @@ At 100,000 polygons (32 vertices, 20 replicates):
 | GeoArrow WKB direct (ADBC) | 252 +/- 19 | 0 |
 | GeoArrow Polygon2D | 310 +/- 40 | 0 |
 | GeoArrow WKB | 330 +/- 36 | 0 |
+| DuckDB `ST_AsWKB` | 568 +/- 37 | 0 |
 | Custom decoder | 737 +/- 61 | 526 |
 | GeoParquet file | 768 +/- 54 | 431 |
 | Arrow file + GeoArrow | 1,132 +/- 67 | 394 |
@@ -141,11 +170,33 @@ At 250,000 points:
 |---|---|---|---|
 | ggplot2 | 72 | 211 MB | No |
 | plotly | 109 | 35.5 MB | Limited |
-| rDeckgl | 96 | **1.7 KB** | Full (60 FPS) |
+| rDeckgl | 96 | **1.7 KB** | Full (GPU) |
 | rMosaic | 3,383 | 29.8 MB | Full (linked views) |
+
+Source: `benchmarks/point_backends/outputs/benchmark_summary_ci95.csv`
+(30 replicates per condition).
+
+## Which outputs back the manuscript
+
+| Manuscript claim | File |
+|---|---|
+| Figure 1C startup-time curves, all point-rendering times | `benchmarks/point_backends/outputs_figures/figures_raw.csv` |
+| Figure 1D serialized object sizes | `benchmarks/point_backends/outputs_extended/benchmark_summary_ci95.csv` |
+| Polygon geometry paragraph (100,000 polygons) | `benchmarks/geometry_geoarrow/outputs_100k/geometry4_breakdown_summary_ci95.csv` |
+
+The same CSVs are mirrored into the manuscript repository under
+`paper/outputs/benchmarks/` and `paper/outputs/geometry4_breakdown_100k/`, where
+`paper/scripts/report_paper_numbers.R` re-derives every quantitative claim in
+the text from them.
+
+`benchmarks/geometry_geoarrow/outputs_smoke/` and `outputs_100k_smoke/` are
+quick smoke runs kept for debugging and are **not** the published numbers.
 
 ## Notes
 
 - CI shown in plots is 95% CI around the mean.
+- The FPS harness under `benchmarks/point_backends/outputs_fps/` is experimental:
+  several conditions have a single replicate, and it was superseded by the
+  forced-redraw harness. No FPS number is reported in the manuscript.
 - `rDeckgl` is pinned in `renv.lock` as a GitHub dependency at a fixed commit SHA.
 - The ADBC GeoArrow path requires `adbcdrivermanager` and `nanoarrow` packages plus DuckDB >= 1.5.

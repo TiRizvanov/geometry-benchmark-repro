@@ -111,7 +111,10 @@ if (has_pkg("rDeckgl")) {
       initialViewState = list(target = list(mean(df$x), mean(df$y), 0), zoom = 0),
       views = list(list("@@type" = "OrthographicView", controller = TRUE, flipY = FALSE)),
       layers = list(list(
-        "@@type" = "ScatterplotLayer", id = "pts", data = "pts",
+        # A bare table name is not a data node rDeckgl resolves: deck.gl treats the
+        # string as a URL and the layer renders zero rows (POINT-01/NEW-01).
+        "@@type" = "ScatterplotLayer", id = "pts",
+        data = list(type = "duckdb", query = "SELECT x, y FROM pts"),
         getPosition = "@@=[x, y, 0]", getRadius = 2, radiusUnits = "pixels",
         getFillColor = list(75, 139, 190, 180), pickable = FALSE
       ))

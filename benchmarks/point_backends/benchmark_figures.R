@@ -37,6 +37,10 @@ replicates     <- as.integer(pa("replicates", "5"))
 timeout_sec    <- as.numeric(pa("timeout", "120"))
 browser_timeout <- as.numeric(pa("browser-timeout", "120000"))
 out_dir        <- pa("out", "benchmarks/point_backends/outputs_figures")
+figure_filter  <- pa("figure", "")
+# One resolution for the whole sweep. It used to drop to 72 dpi above 500K points,
+# about 4.3x fewer pixels, exactly at the crossover the manuscript cites (NEW-05).
+ggplot_dpi     <- as.numeric(pa("dpi", "150"))
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 # Playwright script
@@ -50,6 +54,8 @@ tmp_dir <- tempdir()
 
 # ── All n_points values (each backend stops at its own max) ──────────────
 all_n <- c(1000L, 5000L, 10000L, 50000L, 100000L, 250000L, 500000L, 1000000L, 5000000L)
+n_override <- pa("n", "")
+if (nzchar(n_override)) all_n <- as.integer(strsplit(n_override, ",", fixed = TRUE)[[1]])
 
 # ── Backend definitions ──────────────────────────────────────────────────
 backends <- list()
@@ -167,7 +173,10 @@ if (has_pkg("rDeckgl")) {
         initialViewState = list(target = list(mean(df$x), mean(df$y), 0), zoom = 0),
         views = list(list("@@type" = "OrthographicView", controller = TRUE, flipY = FALSE)),
         layers = list(list(
-          "@@type" = "ScatterplotLayer", id = "points", data = "points",
+          # A bare table name is not a data node rDeckgl resolves: deck.gl treats the
+          # string as a URL and the layer renders zero rows (POINT-01/NEW-01).
+          "@@type" = "ScatterplotLayer", id = "points",
+          data = list(type = "duckdb", query = "SELECT x, y FROM points"),
           getPosition = "@@=[x, y, 0]", getRadius = 2, radiusUnits = "pixels",
           getFillColor = list(75, 139, 190, 180), pickable = FALSE
         ))
@@ -198,34 +207,69 @@ measure_ggplot <- function(widget, n) {
   tmp_png <- tempfile(fileext = ".png")
   t0 <- proc.time()
   suppressMessages(ggplot2::ggsave(
-    tmp_png, plot = widget$obj, width = 8, height = 6,
-    dpi = ifelse(n > 500000, 72, 150)
+    tmp_png, plot = widget$obj, width = 8, height = 6, dpi = ggplot_dpi
   ))
   render_ms <- (proc.time() - t0)[["elapsed"]] * 1000
   payload_bytes <- file.info(tmp_png)$size
   unlink(tmp_png)
-  list(render_ms = render_ms, success = TRUE, payload_bytes = payload_bytes)
+  # No separate serialization phase here, and the bytes are a PNG rather than the
+  # self-contained HTML the browser backends report (NEW-08).
+  list(render_ms = render_ms, save_ms = NA_real_, success = TRUE,
+       payload_bytes = payload_bytes, payload_artifact = "png",
+       observed_rows = NA_real_)
 }
 
-measure_browser <- function(widget, html_path) {
+measure_browser <- function(widget, html_path, expected_rows) {
+  # saveWidget() is a real phase of the browser path and used to sit outside every
+  # reported time (POINT-03); it costs seconds once the layer carries data.
+  t0 <- proc.time()
   htmlwidgets::saveWidget(widget$obj, html_path, selfcontained = TRUE)
+  save_ms <- (proc.time() - t0)[["elapsed"]] * 1000
   payload_bytes <- file.info(html_path)$size
 
-  cmd <- sprintf("node %s %s %d 2>/dev/null",
-                  shQuote(pw_script), shQuote(html_path), as.integer(browser_timeout))
+  fail <- function(msg) list(
+    render_ms = NA_real_, save_ms = save_ms, success = FALSE,
+    payload_bytes = payload_bytes, payload_artifact = "html",
+    observed_rows = NA_real_, error = msg
+  )
+
+  # Keep the child's stderr. Every failure used to collapse to "render_failed", so a
+  # crashed browser, a timeout and a missing script were indistinguishable (NEW-09).
+  stderr_file <- tempfile(fileext = ".err")
+  cmd <- sprintf("node %s %s %d %d 2> %s",
+                  shQuote(pw_script), shQuote(html_path),
+                  as.integer(browser_timeout), as.integer(expected_rows),
+                  shQuote(stderr_file))
   json_out <- tryCatch(
     system(cmd, intern = TRUE, timeout = timeout_sec + 30),
     error = function(e) NA_character_,
     warning = function(w) NA_character_
   )
-  unlink(html_path)
+  child_stderr <- if (file.exists(stderr_file)) {
+    paste(readLines(stderr_file, warn = FALSE), collapse = " | ")
+  } else ""
+  unlink(c(html_path, stderr_file))
 
-  if (is.na(json_out[1]) || length(json_out) == 0)
-    return(list(render_ms = NA_real_, success = FALSE, payload_bytes = payload_bytes))
+  if (length(json_out) == 0 || is.na(json_out[1]))
+    return(fail(if (nzchar(child_stderr)) child_stderr else "detector produced no output"))
 
   res <- tryCatch(jsonlite::fromJSON(json_out[length(json_out)]),
-                   error = function(e) list(render_ms = NA_real_, success = FALSE))
+                   error = function(e) NULL)
+  if (is.null(res))
+    return(fail(paste("unparsable detector output:", json_out[length(json_out)])))
+
+  res$save_ms <- save_ms
   res$payload_bytes <- payload_bytes
+  res$payload_artifact <- "html"
+  res$observed_rows <- res$observed_rows %||% NA_real_
+  if (!isTRUE(res$success)) {
+    res$error <- paste(c(
+      sprintf("detector: %s (rows %s of %s)", res$method %||% "unknown",
+              res$observed_rows %||% NA, expected_rows),
+      if (!is.null(res$console_errors)) paste(res$console_errors, collapse = " | "),
+      if (nzchar(child_stderr)) child_stderr
+    ), collapse = " | ")
+  }
   res
 }
 
@@ -235,7 +279,9 @@ header_written <- FALSE
 all_results <- list()
 
 for (n in all_n) {
-  active <- names(backends)[vapply(backends, function(b) n <= b$max_n, logical(1))]
+  active <- names(backends)[vapply(backends, function(b) {
+    n <= b$max_n && (!nzchar(figure_filter) || figure_filter %in% b$figures)
+  }, logical(1))]
   if (length(active) == 0L) next
 
   fail_count  <- setNames(rep(0L, length(active)), active)
@@ -250,8 +296,11 @@ for (n in all_n) {
       if (method %in% skip_methods) {
         block[[length(block) + 1L]] <- tibble::tibble(
           method = method, n_points = n, replicate = rep_id,
-          build_ms = NA_real_, render_ms = NA_real_, total_ms = NA_real_,
-          payload_bytes = NA_real_, ok = FALSE, error = "SKIPPED"
+          build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
+          total_ms = NA_real_, total_phases = NA_character_,
+          payload_bytes = NA_real_, payload_artifact = NA_character_,
+          observed_rows = NA_real_, expected_rows = n,
+          ok = FALSE, error = "SKIPPED"
         )
         next
       }
@@ -282,8 +331,11 @@ for (n in all_n) {
         }
         block[[length(block) + 1L]] <- tibble::tibble(
           method = method, n_points = n, replicate = rep_id,
-          build_ms = NA_real_, render_ms = NA_real_, total_ms = NA_real_,
-          payload_bytes = NA_real_, ok = FALSE, error = build_res$err
+          build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
+          total_ms = NA_real_, total_phases = NA_character_,
+          payload_bytes = NA_real_, payload_artifact = NA_character_,
+          observed_rows = NA_real_, expected_rows = n,
+          ok = FALSE, error = build_res$err
         )
         next
       }
@@ -291,19 +343,27 @@ for (n in all_n) {
       # Measure render
       if (build_res$widget$type == "ggplot") {
         meas <- tryCatch(measure_ggplot(build_res$widget, n),
-                          error = function(e) list(render_ms = NA_real_, success = FALSE, payload_bytes = NA_real_))
+                          error = function(e) list(render_ms = NA_real_, success = FALSE,
+                                                   payload_bytes = NA_real_, error = conditionMessage(e)))
       } else {
         hp <- file.path(tmp_dir, sprintf("bench_%s_%d_%d.html", gsub(" ", "_", method), n, rep_id))
-        meas <- tryCatch(measure_browser(build_res$widget, hp),
-                          error = function(e) list(render_ms = NA_real_, success = FALSE, payload_bytes = NA_real_))
+        meas <- tryCatch(measure_browser(build_res$widget, hp, n),
+                          error = function(e) list(render_ms = NA_real_, success = FALSE,
+                                                   payload_bytes = NA_real_, error = conditionMessage(e)))
       }
 
       ok <- isTRUE(meas$success) && !is.na(meas$render_ms)
-      total <- if (ok) build_res$build_ms + meas$render_ms else NA_real_
+      # total_ms is the sum of the phases the backend actually has: ggplot2 rasterizes
+      # in one step, the browser backends build, serialize and then render (POINT-03).
+      phase_ms <- c(build = build_res$build_ms,
+                    save = meas$save_ms %||% NA_real_,
+                    render = meas$render_ms %||% NA_real_)
+      total <- if (ok) sum(phase_ms, na.rm = TRUE) else NA_real_
+      total_phases <- paste(names(phase_ms)[!is.na(phase_ms)], collapse = "+")
 
-      cat(sprintf("  build=%6.0fms  render=%6.0fms  total=%6.0fms%s\n",
-                   build_res$build_ms, meas$render_ms %||% -1, total %||% -1,
-                   if (!ok) "  [FAIL]" else ""))
+      cat(sprintf("  build=%6.0fms  save=%6.0fms  render=%6.0fms  total=%6.0fms%s\n",
+                   build_res$build_ms, meas$save_ms %||% -1, meas$render_ms %||% -1,
+                   total %||% -1, if (!ok) "  [FAIL]" else ""))
 
       if (!ok) {
         fail_count[[method]] <- fail_count[[method]] + 1L
@@ -317,9 +377,14 @@ for (n in all_n) {
 
       block[[length(block) + 1L]] <- tibble::tibble(
         method = method, n_points = n, replicate = rep_id,
-        build_ms = build_res$build_ms, render_ms = meas$render_ms,
-        total_ms = total, payload_bytes = meas$payload_bytes %||% NA_real_,
-        ok = ok, error = if (ok) NA_character_ else "render_failed"
+        build_ms = build_res$build_ms, save_ms = meas$save_ms %||% NA_real_,
+        render_ms = meas$render_ms %||% NA_real_,
+        total_ms = total, total_phases = total_phases,
+        payload_bytes = meas$payload_bytes %||% NA_real_,
+        payload_artifact = meas$payload_artifact %||% NA_character_,
+        observed_rows = as.numeric(meas$observed_rows %||% NA_real_),
+        expected_rows = n,
+        ok = ok, error = if (ok) NA_character_ else (meas$error %||% "render_failed")
       )
     }
   }
@@ -339,9 +404,11 @@ summary_df <- raw %>%
   group_by(method, n_points) %>%
   summarise(n = n(),
             mean_build_ms = mean(build_ms),
+            mean_save_ms = mean(save_ms, na.rm = TRUE),
             mean_render_ms = mean(render_ms),
             mean_total_ms = mean(total_ms),
             mean_payload_bytes = mean(payload_bytes, na.rm = TRUE),
+            payload_artifact = paste(unique(payload_artifact), collapse = ","),
             .groups = "drop")
 
 readr::write_csv(summary_df, file.path(out_dir, "figures_summary.csv"))
@@ -349,4 +416,5 @@ readr::write_csv(summary_df, file.path(out_dir, "figures_summary.csv"))
 cat("\nBenchmark completed.\n")
 cat("Raw:", raw_path, "\n")
 cat("Summary:", file.path(out_dir, "figures_summary.csv"), "\n\n")
-print(summary_df %>% select(method, n_points, n, mean_build_ms, mean_render_ms, mean_total_ms), n = 60)
+print(summary_df %>% select(method, n_points, n, mean_build_ms, mean_save_ms,
+                            mean_render_ms, mean_total_ms), n = 60)

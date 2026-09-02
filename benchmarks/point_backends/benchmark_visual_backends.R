@@ -7,7 +7,7 @@ suppressPackageStartupMessages({
   library(ggplot2)
 })
 
-required_pkgs <- c("readr", "tibble", "scales")
+required_pkgs <- c("readr", "tibble", "scales", "jsonlite")
 missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0L) {
   stop(
@@ -77,6 +77,31 @@ serialize_size_bytes <- function(x) {
   length(serialize(x, NULL, version = 3))
 }
 
+# The R-serialized widget is not what reaches the browser (SIZE-01), and a size
+# number means nothing without the transport that produced it (SIZE-04/NEW-03).
+# Report the JSON spec that actually travels alongside the object size, and name
+# the transport: every builder here calls deckgl() without a data_dir, so the rows
+# are inlined into the spec rather than externalized to a sidecar.
+widget_size_parts <- function(obj) {
+  spec <- obj$x$spec
+  if (is.null(spec)) {
+    return(list(
+      payload_bytes = as.numeric(serialize_size_bytes(obj)),
+      spec_json_bytes = NA_real_,
+      data_transport = NA_character_
+    ))
+  }
+  json_bytes <- tryCatch(
+    as.numeric(nchar(jsonlite::toJSON(spec, auto_unbox = TRUE, null = "null"), type = "bytes")),
+    error = function(e) NA_real_
+  )
+  list(
+    payload_bytes = as.numeric(serialize_size_bytes(obj)),
+    spec_json_bytes = json_bytes,
+    data_transport = "inline"
+  )
+}
+
 build_ggplot2 <- function(df) {
   p <- ggplot2::ggplot(df, ggplot2::aes(x = x, y = y, color = cluster)) +
     ggplot2::geom_point(size = 0.3, alpha = 0.7, stroke = 0) +
@@ -116,7 +141,9 @@ build_rdeckgl <- function(df) {
       list(
         "@@type" = "ScatterplotLayer",
         id = "points",
-        data = "points",
+        # A bare table name is not a data node rDeckgl resolves: deck.gl treats the
+        # string as a URL and the layer renders zero rows (POINT-01/NEW-01).
+        data = list(type = "duckdb", query = "SELECT x, y FROM points"),
         getPosition = "@@=[x, y, 0]",
         getRadius = 2,
         radiusUnits = "pixels",
@@ -175,9 +202,12 @@ measure_once <- function(method, df, timeout = timeout_sec) {
       t <- system.time({
         obj <- builders[[method]](df)
       })[["elapsed"]]
+      parts <- widget_size_parts(obj)
       list(
         elapsed_ms = as.numeric(t) * 1000,
-        payload_bytes = as.numeric(serialize_size_bytes(obj)),
+        payload_bytes = parts$payload_bytes,
+        spec_json_bytes = parts$spec_json_bytes,
+        data_transport = parts$data_transport,
         error = NA_character_
       )
     },
@@ -190,6 +220,8 @@ measure_once <- function(method, df, timeout = timeout_sec) {
       list(
         elapsed_ms = NA_real_,
         payload_bytes = NA_real_,
+        spec_json_bytes = NA_real_,
+        data_transport = NA_character_,
         error = msg
       )
     }
@@ -199,6 +231,8 @@ measure_once <- function(method, df, timeout = timeout_sec) {
     method = method,
     build_ms = result$elapsed_ms,
     payload_bytes = result$payload_bytes,
+    spec_json_bytes = result$spec_json_bytes,
+    data_transport = result$data_transport,
     ok = is.na(result$error),
     error = result$error
   )
@@ -237,6 +271,7 @@ for (n in n_points) {
       if (method %in% skip_methods) {
         return(tibble::tibble(
           method = method, build_ms = NA_real_, payload_bytes = NA_real_,
+          spec_json_bytes = NA_real_, data_transport = NA_character_,
           ok = FALSE, error = "SKIPPED (prior failures at this n)",
           n_points = n, replicate = rep_id, seed = seed
         ))
@@ -280,6 +315,8 @@ summary_ci <- raw_results %>%
     ci95_build_ms_lower = mean_build_ms - ci95_build_ms,
     ci95_build_ms_upper = mean_build_ms + ci95_build_ms,
     mean_payload_bytes = mean(payload_bytes, na.rm = TRUE),
+    mean_spec_json_bytes = mean(spec_json_bytes, na.rm = TRUE),
+    data_transport = paste(unique(stats::na.omit(data_transport)), collapse = ","),
     sd_payload_bytes = stats::sd(payload_bytes, na.rm = TRUE),
     se_payload_bytes = sd_payload_bytes / sqrt(n),
     ci95_payload_bytes = stats::qt(0.975, df = pmax(1, n - 1)) * se_payload_bytes,

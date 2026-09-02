@@ -83,9 +83,28 @@ measure_ms <- function(expr) {
 }
 
 current_heap_mb <- function() {
-  # Avoid gc() — it can segfault when DuckDB/Arrow external pointers are live.
-  # Instead parse /proc or use Ncells/Vcells from .Internal if available.
-  NA_real_
+  # gc() can segfault while DuckDB/Arrow external pointers are live, so read the
+  # process RSS from the OS instead of R's own accounting. This also counts the
+  # Arrow and DuckDB allocations, which is what the geometry paths are made of.
+  rss_kb <- tryCatch(
+    suppressWarnings(as.numeric(system2(
+      "ps", c("-o", "rss=", "-p", Sys.getpid()), stdout = TRUE, stderr = FALSE
+    ))),
+    error = function(e) NA_real_
+  )
+  if (length(rss_kb) != 1L || !is.finite(rss_kb)) NA_real_ else rss_kb / 1024
+}
+
+# The geometry rows this approach materialized in R. payload_rows used to be the
+# source COUNT(*) for every approach, which made it a restatement of n_polygons
+# (POLY-07). decode_wkb_list() returns the number of geometries it decoded, so the
+# decode phase already carries the count; the GeoArrow paths decode browser-side
+# and R has no count to report.
+decoded_row_count <- function(decode) {
+  if (is.null(decode) || inherits(decode, "error")) return(NA_real_)
+  value <- decode$value
+  if (!is.numeric(value) || length(value) != 1L) return(NA_real_)
+  as.numeric(value)
 }
 
 memory_tracker_start <- function() {
@@ -460,8 +479,8 @@ measure_browser_first_frame <- function(widget, timeout_ms, viewport_width, view
   disabled <- list(
     ms = NA_real_,
     ok = FALSE,
-    detection = NA_character_,
-    error = "Browser timing disabled"
+    detection = "disabled",
+    error = NA_character_
   )
   if (!browser_first_frame) {
     return(disabled)
@@ -968,7 +987,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = one_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = one_mem_stats$mem_end_delta_mb,
         payload_bytes = as.numeric(one_payload_bytes),
-        payload_rows = n_rows_geom,
+        payload_rows = as.numeric(nrow(one_fetch$data)),
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(one_render, "error"),
         error = dplyr::coalesce(
           if (inherits(one_render, "error")) conditionMessage(one_render) else NA_character_,
@@ -993,7 +1013,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = two_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = two_mem_stats$mem_end_delta_mb,
         payload_bytes = as.numeric(two_payload_bytes),
-        payload_rows = n_rows_geom,
+        payload_rows = as.numeric(nrow(two_fetch$data)),
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(two_render, "error"),
         error = dplyr::coalesce(
           if (inherits(two_render, "error")) conditionMessage(two_render) else NA_character_,
@@ -1018,7 +1039,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = three_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = three_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(three_export, "error")) NA_real_ else as.numeric(three_export$value),
-        payload_rows = n_rows_geom,
+        payload_rows = decoded_row_count(three_decode),
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(three_export, "error") && !is.null(three_render) && !inherits(three_render, "error"),
         error = dplyr::coalesce(
           if (inherits(three_export, "error")) conditionMessage(three_export) else NA_character_,
@@ -1044,7 +1066,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = four_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = four_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(four_export, "error")) NA_real_ else as.numeric(four_export$value),
-        payload_rows = n_rows_geom,
+        payload_rows = decoded_row_count(four_decode),
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(four_export, "error") && !is.null(four_render) && !inherits(four_render, "error"),
         error = dplyr::coalesce(
           if (inherits(four_export, "error")) conditionMessage(four_export) else NA_character_,
@@ -1070,7 +1093,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = five_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = five_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(five_export, "error")) NA_real_ else as.numeric(length(five_export$value)),
-        payload_rows = n_rows_geom,
+        payload_rows = NA_real_,
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(five_export, "error") && !is.null(five_render) && !inherits(five_render, "error"),
         error = dplyr::coalesce(
           if (inherits(five_export, "error")) conditionMessage(five_export) else NA_character_,
@@ -1096,7 +1120,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = six_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = six_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(six_export, "error")) NA_real_ else as.numeric(length(six_export$value)),
-        payload_rows = n_rows_geom,
+        payload_rows = NA_real_,
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(six_export, "error") && !is.null(six_render) && !inherits(six_render, "error"),
         error = dplyr::coalesce(
           if (inherits(six_export, "error")) conditionMessage(six_export) else NA_character_,
@@ -1122,7 +1147,8 @@ for (n in n_polygons) {
         mem_peak_delta_mb = seven_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = seven_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(seven_export, "error")) NA_real_ else as.numeric(length(seven_export$value)),
-        payload_rows = n_rows_geom,
+        payload_rows = NA_real_,
+        source_rows = as.numeric(n_rows_geom),
         ok = !inherits(seven_export, "error") && !is.null(seven_render) && !inherits(seven_render, "error"),
         error = dplyr::coalesce(
           if (inherits(seven_export, "error")) conditionMessage(seven_export) else NA_character_,
@@ -1144,7 +1170,13 @@ for (n in n_polygons) {
 raw <- dplyr::bind_rows(all_rows) %>%
   mutate(
     total_ms = query_or_export_ms + transport_ms + decode_ms + dplyr::coalesce(render_ms, 0),
-    total_plus_first_frame_ms = total_ms + dplyr::coalesce(browser_first_frame_ms, 0)
+    # NA, not total_ms, when the browser frame was never observed: the field named
+    # for including the first frame used to equal the field that excludes it (NEW-04).
+    total_plus_first_frame_ms = dplyr::if_else(
+      is.na(browser_first_frame_ms), NA_real_, total_ms + browser_first_frame_ms
+    ),
+    # A row carrying an error is not a row the summary may average (NEW-06).
+    ok = ok & is.na(error)
   )
 
 raw_path <- file.path(out_dir, "geometry4_breakdown_raw.csv")

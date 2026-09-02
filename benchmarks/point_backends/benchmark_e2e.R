@@ -44,12 +44,12 @@ n_points <- as.integer(strsplit(parse_arg("n", "1000,5000,10000,50000,100000,250
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 # Check Playwright availability
-playwright_script <- "benchmarks/point_backends/measure_render_playwright.mjs"
+playwright_script <- "benchmarks/point_backends/measure_render_v2.mjs"
 if (!file.exists(playwright_script)) {
   # Try relative to this script's location
   script_dir <- tryCatch(dirname(normalizePath(sys.frame(1)$ofile)), error = function(e) NULL)
   if (!is.null(script_dir)) {
-    playwright_script <- file.path(script_dir, "measure_render_playwright.mjs")
+    playwright_script <- file.path(script_dir, "measure_render_v2.mjs")
   }
 }
 has_playwright <- system("which node", intern = FALSE, ignore.stdout = TRUE, ignore.stderr = TRUE) == 0 &&
@@ -114,7 +114,10 @@ build_rdeckgl <- function(df) {
     initialViewState = list(target = list(mean(df$x), mean(df$y), 0), zoom = 0),
     views = list(list("@@type" = "OrthographicView", controller = TRUE, flipY = FALSE)),
     layers = list(list(
-      "@@type" = "ScatterplotLayer", id = "points", data = "points",
+      # A bare table name is not a data node rDeckgl resolves: deck.gl treats the
+      # string as a URL and the layer renders zero rows (POINT-01/NEW-01).
+      "@@type" = "ScatterplotLayer", id = "points",
+      data = list(type = "duckdb", query = "SELECT x, y FROM points"),
       getPosition = "@@=[x, y, 0]", getRadius = 2, radiusUnits = "pixels",
       getFillColor = list(75, 139, 190, 180), pickable = FALSE
     ))
@@ -153,7 +156,7 @@ builders <- builders[available_backends]
 # ------------------------------------------------------------------
 # Save widget to HTML and measure browser render time
 # ------------------------------------------------------------------
-save_and_measure <- function(result, html_path) {
+save_and_measure <- function(result, html_path, expected_rows) {
   if (result$type == "ggplot") {
     # Save ggplot as self-contained HTML with embedded image
     tmp_png <- tempfile(fileext = ".png")
@@ -170,8 +173,9 @@ save_and_measure <- function(result, html_path) {
   }
 
   # Measure browser render time with Playwright
-  cmd <- sprintf("node %s %s %d 2>/dev/null",
-                  shQuote(playwright_script), shQuote(html_path), browser_timeout_ms)
+  cmd <- sprintf("node %s %s %d %d 2>/dev/null",
+                  shQuote(playwright_script), shQuote(html_path), browser_timeout_ms,
+                  as.integer(expected_rows))
   json_out <- tryCatch(
     system(cmd, intern = TRUE, timeout = timeout_sec + 10),
     error = function(e) NA_character_,
@@ -256,7 +260,7 @@ for (n in n_points) {
       # 3) Save to HTML and measure browser render
       html_path <- file.path(tmp_dir, sprintf("bench_%s_%d_%d.html", gsub(" ", "_", method), n, rep_id))
       browser_result <- tryCatch(
-        save_and_measure(build_result$widget, html_path),
+        save_and_measure(build_result$widget, html_path, n),
         error = function(e) list(render_ms = NA_real_, success = FALSE, method = "save_error")
       )
       unlink(html_path)

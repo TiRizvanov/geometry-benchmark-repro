@@ -200,3 +200,15 @@ quick smoke runs kept for debugging and are **not** the published numbers.
   forced-redraw harness. No FPS number is reported in the manuscript.
 - `rDeckgl` is pinned in `renv.lock` as a GitHub dependency at a fixed commit SHA.
 - The ADBC GeoArrow path requires `adbcdrivermanager` and `nanoarrow` packages plus DuckDB >= 1.5.
+- The GeoParquet path loads `parquet-wasm` from `https://unpkg.com` at run time, so
+  that arm needs network access and can fail transiently. In the 2026-09 run this cost
+  16 of 1,120 replicates at n = 5,000 and 10,000; no replicate at 100,000 was affected.
+- The `renv`-pinned `rDeckgl` build is not interchangeable with the CRAN one despite
+  sharing the version string 0.1.0: the pinned build has no `data_transport`/`data_dir`
+  arguments, and its GeoArrow export falls back to Arrow IPC because DuckDB here has no
+  `arrows` COPY function. Under that fallback a ScatterplotLayer binds 2 rows out of
+  100,000, so the point benchmarks use the JSON transport, which hydrates the queried
+  rows into the widget.
+- Render completion is decided by the number of marks the widget actually drew, not by
+  counting non-white canvas pixels. An empty WebGL canvas reads back as transparent
+  black and satisfied the old pixel rule maximally; see `BENCHMARK_BUG_VERIFICATION.md`.

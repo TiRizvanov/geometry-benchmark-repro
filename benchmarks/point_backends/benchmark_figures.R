@@ -25,6 +25,22 @@ required_pkgs <- c("readr", "tibble", "scales", "htmlwidgets", "jsonlite")
 missing <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing) > 0L) stop("Missing: ", paste(missing, collapse = ", "))
 
+# The shared helpers live in benchmarks/lib. Walk up from the script rather than
+# assuming a fixed depth, because the legacy scripts/ copies sit one level higher.
+find_lib_dir <- function(start) {
+  d <- start
+  for (i in seq_len(4L)) {
+    for (cand in c(file.path(d, "lib"), file.path(d, "benchmarks", "lib"))) {
+      if (file.exists(file.path(cand, "run_manifest.R"))) return(cand)
+    }
+    d <- dirname(d)
+  }
+  stop("cannot locate benchmarks/lib from ", start, call. = FALSE)
+}
+lib_dir <- find_lib_dir(dirname(normalizePath(sub("^--file=", "",
+  grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)[[1]]))))
+source(file.path(lib_dir, "run_manifest.R"))
+
 args <- commandArgs(trailingOnly = TRUE)
 pa <- function(flag, default) {
   key <- paste0("--", flag, "=")
@@ -38,6 +54,7 @@ timeout_sec    <- as.numeric(pa("timeout", "120"))
 browser_timeout <- as.numeric(pa("browser-timeout", "120000"))
 out_dir        <- pa("out", "benchmarks/point_backends/outputs_figures")
 figure_filter  <- pa("figure", "")
+run_status     <- pa("status", "pilot")
 # One resolution for the whole sweep. It used to drop to 72 dpi above 500K points,
 # about 4.3x fewer pixels, exactly at the crossover the manuscript cites (NEW-05).
 ggplot_dpi     <- as.numeric(pa("dpi", "150"))
@@ -288,19 +305,35 @@ for (n in all_n) {
   skip_methods <- character(0)
   block <- list()
 
+  # POINT-05: one discarded build per method, so the first measured replicate does
+  # not absorb library load and JIT cost. A cold build measured 1,614 ms against
+  # 120 ms warm, which is larger than most of the differences being compared.
+  warmup_df <- make_points(1000L, 1L)
+  for (method in active) {
+    try(suppressWarnings(backends[[method]]$build(warmup_df)), silent = TRUE)
+  }
+  rm(warmup_df)
+
   for (rep_id in seq_len(replicates)) {
     seed <- 2000L + rep_id + as.integer(n %% 1e6)
     df <- make_points(n, seed)
 
-    for (method in active) {
+    # Rotate the order each replicate so no method permanently occupies the first
+    # slot, where cache and allocator state differ from the rest (POINT-05).
+    shift <- (rep_id - 1L) %% length(active)
+    ordered <- if (shift == 0L) active else c(active[(shift + 1L):length(active)], active[seq_len(shift)])
+
+    for (method_idx in seq_along(ordered)) {
+      method <- ordered[[method_idx]]
       if (method %in% skip_methods) {
         block[[length(block) + 1L]] <- tibble::tibble(
-          method = method, n_points = n, replicate = rep_id,
+          method = method, n_points = n, replicate = rep_id, method_order = method_idx,
           build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
           total_ms = NA_real_, total_phases = NA_character_,
           payload_bytes = NA_real_, payload_artifact = NA_character_,
           observed_rows = NA_real_, expected_rows = n,
-          ok = FALSE, error = "SKIPPED"
+          status = "skipped", ok = FALSE,
+          error = "skipped after repeated failures at this n"
         )
         next
       }
@@ -330,12 +363,12 @@ for (n in all_n) {
           cat(sprintf("    -> %s skipped\n", method))
         }
         block[[length(block) + 1L]] <- tibble::tibble(
-          method = method, n_points = n, replicate = rep_id,
+          method = method, n_points = n, replicate = rep_id, method_order = method_idx,
           build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
           total_ms = NA_real_, total_phases = NA_character_,
           payload_bytes = NA_real_, payload_artifact = NA_character_,
           observed_rows = NA_real_, expected_rows = n,
-          ok = FALSE, error = build_res$err
+          status = "failed", ok = FALSE, error = build_res$err
         )
         next
       }
@@ -376,7 +409,7 @@ for (n in all_n) {
       }
 
       block[[length(block) + 1L]] <- tibble::tibble(
-        method = method, n_points = n, replicate = rep_id,
+        method = method, n_points = n, replicate = rep_id, method_order = method_idx,
         build_ms = build_res$build_ms, save_ms = meas$save_ms %||% NA_real_,
         render_ms = meas$render_ms %||% NA_real_,
         total_ms = total, total_phases = total_phases,
@@ -384,7 +417,8 @@ for (n in all_n) {
         payload_artifact = meas$payload_artifact %||% NA_character_,
         observed_rows = as.numeric(meas$observed_rows %||% NA_real_),
         expected_rows = n,
-        ok = ok, error = if (ok) NA_character_ else (meas$error %||% "render_failed")
+        status = if (ok) "ok" else "failed", ok = ok,
+        error = if (ok) NA_character_ else (meas$error %||% "render_failed")
       )
     }
   }
@@ -399,6 +433,17 @@ for (n in all_n) {
 raw <- dplyr::bind_rows(all_results)
 
 # ── Summary ──────────────────────────────────────────────────────────────
+# POINT-06: account for every planned condition, not only the ones that ran.
+status_counts <- raw %>%
+  group_by(method, n_points) %>%
+  summarise(n_planned = dplyr::n(),
+            n_ok = sum(status == "ok"),
+            n_failed = sum(status == "failed"),
+            n_skipped = sum(status == "skipped"),
+            .groups = "drop")
+
+# POINT-07: a mean alone hides the spread the large conditions actually carry, so
+# report a robust centre and dispersion beside it.
 summary_df <- raw %>%
   filter(ok) %>%
   group_by(method, n_points) %>%
@@ -407,14 +452,26 @@ summary_df <- raw %>%
             mean_save_ms = mean(save_ms, na.rm = TRUE),
             mean_render_ms = mean(render_ms),
             mean_total_ms = mean(total_ms),
+            median_total_ms = stats::median(total_ms),
+            iqr_total_ms = stats::IQR(total_ms),
+            min_total_ms = min(total_ms),
+            max_total_ms = max(total_ms),
             mean_payload_bytes = mean(payload_bytes, na.rm = TRUE),
             payload_artifact = paste(unique(payload_artifact), collapse = ","),
-            .groups = "drop")
+            .groups = "drop") %>%
+  dplyr::left_join(status_counts, by = c("method", "n_points"))
 
 readr::write_csv(summary_df, file.path(out_dir, "figures_summary.csv"))
 
 cat("\nBenchmark completed.\n")
 cat("Raw:", raw_path, "\n")
 cat("Summary:", file.path(out_dir, "figures_summary.csv"), "\n\n")
-print(summary_df %>% select(method, n_points, n, mean_build_ms, mean_save_ms,
-                            mean_render_ms, mean_total_ms), n = 60)
+print(summary_df %>% select(method, n_points, n_planned, n_ok, n_failed, n_skipped,
+                            mean_total_ms, median_total_ms, iqr_total_ms), n = 60)
+
+write_run_manifest(
+  out_dir, run_status, "benchmark_figures.R",
+  extra = list(replicates = replicates, n_points = all_n,
+               figure = if (nzchar(figure_filter)) figure_filter else "all",
+               ggplot_dpi = ggplot_dpi)
+)

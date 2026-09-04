@@ -17,6 +17,22 @@ if (length(missing_pkgs) > 0L) {
   )
 }
 
+# The shared helpers live in benchmarks/lib. Walk up from the script rather than
+# assuming a fixed depth, because the legacy scripts/ copies sit one level higher.
+find_lib_dir <- function(start) {
+  d <- start
+  for (i in seq_len(4L)) {
+    for (cand in c(file.path(d, "lib"), file.path(d, "benchmarks", "lib"))) {
+      if (file.exists(file.path(cand, "run_manifest.R"))) return(cand)
+    }
+    d <- dirname(d)
+  }
+  stop("cannot locate benchmarks/lib from ", start, call. = FALSE)
+}
+lib_dir <- find_lib_dir(dirname(normalizePath(sub("^--file=", "",
+  grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)[[1]]))))
+source(file.path(lib_dir, "run_manifest.R"))
+
 args <- commandArgs(trailingOnly = TRUE)
 parse_arg <- function(flag, default) {
   key <- paste0("--", flag, "=")
@@ -32,6 +48,7 @@ bootstrap_iters <- as.integer(parse_arg("bootstrap", "2000"))
 out_dir <- parse_arg("out", "benchmarks/point_backends/outputs")
 
 timeout_sec <- as.numeric(parse_arg("timeout", "120"))
+run_status <- parse_arg("status", "pilot")
 n_points <- as.integer(strsplit(parse_arg("n", "1000,5000,10000,50000,100000,250000,500000,1000000,5000000,10000000"), ",", fixed = TRUE)[[1]])
 if (any(!is.finite(n_points)) || any(n_points <= 0)) {
   stop("Invalid --n argument. Use a comma-separated list of positive integers.")
@@ -383,3 +400,8 @@ cat(" - ", raw_path, "\n", sep = "")
 cat(" - ", summary_path, "\n", sep = "")
 cat(" - ", speedup_path, "\n", sep = "")
 cat(" - ", si_path, "\n", sep = "")
+
+write_run_manifest(
+  out_dir, run_status, "benchmark_visual_backends.R",
+  extra = list(replicates = replicates, n_points = n_points, bootstrap = bootstrap_iters)
+)

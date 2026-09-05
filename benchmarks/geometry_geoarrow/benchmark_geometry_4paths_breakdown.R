@@ -674,7 +674,10 @@ for (n in n_polygons) {
   adbcdrivermanager::adbc_statement_execute_query(adbc_stmt)
   adbcdrivermanager::adbc_statement_release(adbc_stmt)
 
-  for (rep_id in seq_len(replicates)) {
+  # NEW-10: one discarded pass per n, mirroring POINT-05 in benchmark_figures.R.
+  # Without it replicate 1 is measured cold and was a Tukey high outlier in 9 of
+  # 56 conditions on 2026-09-05. rep_id 0 runs the full body and is not recorded.
+  for (rep_id in seq_len(replicates + 1L) - 1L) {
     q_direct <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom::BLOB AS geometry FROM polygons WHERE geom IS NOT NULL"
     q_wkb <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, ST_AsWKB(geom) AS geometry FROM polygons WHERE geom IS NOT NULL"
 
@@ -1248,8 +1251,10 @@ for (n in n_polygons) {
       )
     )
 
-    row_idx <- row_idx + 1L
-    all_rows[[row_idx]] <- dplyr::bind_rows(rows)
+    if (rep_id > 0L) {
+      row_idx <- row_idx + 1L
+      all_rows[[row_idx]] <- dplyr::bind_rows(rows)
+    }
   }
 
   # Close ADBC connection for this n iteration

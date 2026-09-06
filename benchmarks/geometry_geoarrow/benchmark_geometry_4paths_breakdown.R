@@ -687,7 +687,9 @@ for (n in n_polygons) {
     query_counter_reset()
     one_fetch <- fetch_with_phases(con, q_direct)
     one_mem <- memory_tracker_sample(one_mem)
-    one_decode <- measure_ms(function() decode_mixed_geometry(one_fetch$data$geometry))
+    # POLY-04: the spec below carries the SQL string, not these rows, so deck.gl
+    # refetches and decodes for itself. An R-side decode here reached nothing.
+    one_decode <- list(value = NULL, elapsed_ms = 0)
     one_mem <- memory_tracker_sample(one_mem)
     one_spec <- measure_ms(function() make_deckgl_query_spec(q_direct))
     one_render <- tryCatch(
@@ -714,7 +716,7 @@ for (n in n_polygons) {
     query_counter_reset()
     two_fetch <- fetch_with_phases(con, q_wkb)
     two_mem <- memory_tracker_sample(two_mem)
-    two_decode <- measure_ms(function() decode_wkb_list(two_fetch$data$geometry))
+    two_decode <- list(value = NULL, elapsed_ms = 0)
     two_mem <- memory_tracker_sample(two_mem)
     two_spec <- measure_ms(function() make_deckgl_query_spec(q_wkb))
     two_render <- tryCatch(
@@ -759,14 +761,9 @@ for (n in n_polygons) {
     }
     three_mem <- memory_tracker_sample(three_mem)
 
-    three_decode <- if (!is.null(three_transport)) {
-      measure_ms(function() {
-        tab <- arrow::read_ipc_stream(arrow_file)
-        decode_wkb_list(tab$geometry)
-      })
-    } else {
-      NULL
-    }
+    # POLY-04: the layer is fed the base64 payload and decodes in the browser.
+    # Reading the file back to decode it in R produced a timing nothing consumed.
+    three_decode <- list(value = NULL, elapsed_ms = 0)
     three_mem <- memory_tracker_sample(three_mem)
 
     three_spec <- if (!is.null(three_transport)) {
@@ -821,14 +818,7 @@ for (n in n_polygons) {
     }
     four_mem <- memory_tracker_sample(four_mem)
 
-    four_decode <- if (!is.null(four_transport)) {
-      measure_ms(function() {
-        tab <- arrow::read_parquet(parquet_file)
-        decode_wkb_list(tab$geometry)
-      })
-    } else {
-      NULL
-    }
+    four_decode <- list(value = NULL, elapsed_ms = 0)
     four_mem <- memory_tracker_sample(four_mem)
 
     four_spec <- if (!is.null(four_transport)) {
@@ -1056,8 +1046,8 @@ for (n in n_polygons) {
         source_rows = as.numeric(n_rows_geom),
         wall_ms = one_wall_ms,
         query_executions = one_queries,
-        decode_runtime = "R",
-        render_consumes_r_decode = FALSE,
+        decode_runtime = "browser",
+        r_phases_feed_render = FALSE,
         ok = !inherits(one_render, "error"),
         error = dplyr::coalesce(
           if (inherits(one_render, "error")) conditionMessage(one_render) else NA_character_,
@@ -1086,8 +1076,8 @@ for (n in n_polygons) {
         source_rows = as.numeric(n_rows_geom),
         wall_ms = two_wall_ms,
         query_executions = two_queries,
-        decode_runtime = "R",
-        render_consumes_r_decode = FALSE,
+        decode_runtime = "browser",
+        r_phases_feed_render = FALSE,
         ok = !inherits(two_render, "error"),
         error = dplyr::coalesce(
           if (inherits(two_render, "error")) conditionMessage(two_render) else NA_character_,
@@ -1112,12 +1102,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = three_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = three_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(three_export, "error")) NA_real_ else as.numeric(three_export$value),
-        payload_rows = decoded_row_count(three_decode),
+        payload_rows = NA_real_,
         source_rows = as.numeric(n_rows_geom),
         wall_ms = three_wall_ms,
         query_executions = three_queries,
-        decode_runtime = "R",
-        render_consumes_r_decode = FALSE,
+        decode_runtime = "browser",
+        r_phases_feed_render = TRUE,
         ok = !inherits(three_export, "error") && !is.null(three_render) && !inherits(three_render, "error"),
         error = dplyr::coalesce(
           if (inherits(three_export, "error")) conditionMessage(three_export) else NA_character_,
@@ -1143,12 +1133,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = four_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = four_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(four_export, "error")) NA_real_ else as.numeric(four_export$value),
-        payload_rows = decoded_row_count(four_decode),
+        payload_rows = NA_real_,
         source_rows = as.numeric(n_rows_geom),
         wall_ms = four_wall_ms,
         query_executions = four_queries,
-        decode_runtime = "R",
-        render_consumes_r_decode = FALSE,
+        decode_runtime = "browser",
+        r_phases_feed_render = TRUE,
         ok = !inherits(four_export, "error") && !is.null(four_render) && !inherits(four_render, "error"),
         error = dplyr::coalesce(
           if (inherits(four_export, "error")) conditionMessage(four_export) else NA_character_,
@@ -1179,7 +1169,7 @@ for (n in n_polygons) {
         wall_ms = five_wall_ms,
         query_executions = five_queries,
         decode_runtime = "browser",
-        render_consumes_r_decode = TRUE,
+        r_phases_feed_render = TRUE,
         ok = !inherits(five_export, "error") && !is.null(five_render) && !inherits(five_render, "error"),
         error = dplyr::coalesce(
           if (inherits(five_export, "error")) conditionMessage(five_export) else NA_character_,
@@ -1210,7 +1200,7 @@ for (n in n_polygons) {
         wall_ms = six_wall_ms,
         query_executions = six_queries,
         decode_runtime = "browser",
-        render_consumes_r_decode = TRUE,
+        r_phases_feed_render = TRUE,
         ok = !inherits(six_export, "error") && !is.null(six_render) && !inherits(six_render, "error"),
         error = dplyr::coalesce(
           if (inherits(six_export, "error")) conditionMessage(six_export) else NA_character_,
@@ -1241,7 +1231,7 @@ for (n in n_polygons) {
         wall_ms = seven_wall_ms,
         query_executions = seven_queries,
         decode_runtime = "browser",
-        render_consumes_r_decode = TRUE,
+        r_phases_feed_render = TRUE,
         ok = !inherits(seven_export, "error") && !is.null(seven_render) && !inherits(seven_render, "error"),
         error = dplyr::coalesce(
           if (inherits(seven_export, "error")) conditionMessage(seven_export) else NA_character_,
@@ -1264,7 +1254,15 @@ for (n in n_polygons) {
 
 raw <- dplyr::bind_rows(all_rows) %>%
   mutate(
-    total_ms = query_or_export_ms + transport_ms + decode_ms + dplyr::coalesce(render_ms, 0),
+    # Only phases whose output reaches the rendered widget belong in the total.
+    # Approaches 1 and 2 hand deck.gl a SQL string and a connection, so their
+    # R-side fetch is a probe of the same query the widget runs for itself
+    # (POLY-03) and counting both would bill the same data twice.
+    total_ms = dplyr::if_else(
+      r_phases_feed_render,
+      query_or_export_ms + transport_ms + decode_ms + dplyr::coalesce(render_ms, 0),
+      render_ms
+    ),
     # NA, not total_ms, when the browser frame was never observed: the field named
     # for including the first frame used to equal the field that excludes it (NEW-04).
     total_plus_first_frame_ms = dplyr::if_else(
@@ -1275,7 +1273,7 @@ raw <- dplyr::bind_rows(all_rows) %>%
     # total_ms sums independently timed component probes; wall_ms is one measured
     # span over the same work, so the two can be compared rather than conflated
     # (POLY-05). They differ by whatever falls between the probes.
-    total_is_component_sum = TRUE,
+    total_is_component_sum = r_phases_feed_render,
     total_wall_delta_ms = wall_ms - total_ms
   )
 
@@ -1291,7 +1289,7 @@ summary_ci <- raw %>%
     mean_wall_ms = mean(wall_ms, na.rm = TRUE),
     mean_total_wall_delta_ms = mean(total_wall_delta_ms, na.rm = TRUE),
     decode_runtime = paste(unique(decode_runtime), collapse = ","),
-    render_consumes_r_decode = all(render_consumes_r_decode),
+    r_phases_feed_render = all(r_phases_feed_render),
     mean_query_or_export_ms = mean(query_or_export_ms, na.rm = TRUE),
     mean_transport_ms = mean(transport_ms, na.rm = TRUE),
     mean_decode_ms = mean(decode_ms, na.rm = TRUE),

@@ -1,0 +1,1618 @@
+diff -ruN base/NEWS.md new/NEWS.md
+--- a/NEWS.md	2026-09-16 21:42:52
++++ b/NEWS.md	2026-09-16 21:42:52
+@@ -1,3 +1,46 @@
++# rMosaic 0.1.3.9003
++
++* Drop the registered Parquet buffer from the DuckDB-WASM filesystem once the
++  table is materialised, so the payload is no longer resident twice, and
++  register it under a unique name so two widgets sharing a table name on one
++  page cannot overwrite each other.
++* Report the real cause when a page saved with `selfcontained = TRUE` cannot
++  resolve a file-transport payload.
++* Scope an auto-created `data_dir` to the Shiny session and remove it when the
++  session ends.
++
++# rMosaic 0.1.3.9002
++
++* Ship `data_transport = "file"` payloads as an html dependency attachment of
++  the widget, so the relative Arrow/Parquet URL resolves in the RStudio Viewer,
++  in Shiny and after `htmlwidgets::saveWidget(selfcontained = FALSE)` into any
++  directory, not only when the page is served from `data_dir`. `data_dir` now
++  defaults to a session temporary directory.
++* `runMosaicApp()`, `runMosaicWithExport()` and `runMosaicExport()` accept and
++  forward `con`, which their inherited documentation already referred to.
++* Document that the `copy_arrows` rung only loads the nanoarrow extension and
++  never installs it, that data.frames overwrite an existing table of the same
++  name on a supplied connection, and that the widget's query channel executes
++  the page's SQL on that connection.
++
++# rMosaic 0.1.3.9001
++
++* `mosaic()` gains a `con` argument. With `backend = "r"` a supplied DuckDB
++  DBI connection is queried in place instead of copying data into a fresh
++  in-memory DuckDB, so tables that already live in a database file are never
++  materialised in R; `data` becomes optional and any data.frames it holds are
++  still written to that connection. Supplied connections are never
++  disconnected; only connections `mosaic()` opened itself are closed when the
++  Shiny session ends.
++* `data` elements may now be single SQL strings evaluated on `con`. For
++  `backend = "r"` they become temporary views; for `backend = "wasm"` they are
++  streamed from DuckDB to the browser payload (Arrow IPC via the community
++  'nanoarrow' extension, else record-batch streaming through 'arrow', else
++  Parquet) without `DBI::dbGetQuery()`. The widget records the export method
++  per table under `input_exports`, and the JavaScript loader accepts Parquet
++  files and inline Arrow IPC or Parquet payloads for DuckDB-WASM. The
++  `rMosaic.export_methods` option restricts which export methods are tried.
++
+ # rMosaic 0.1.3.9000
+ 
+ * Reduce row-conversion overhead for plain data frames in inline WASM data
+diff -ruN base/R/exportSelection.R new/R/exportSelection.R
+--- a/R/exportSelection.R	2026-06-02 01:23:54
++++ b/R/exportSelection.R	2026-09-16 21:42:52
+@@ -19,7 +19,8 @@
+     title = NULL,
+     width = "100%",
+     height = "600px",
+-    selection_env = NULL) {
++    selection_env = NULL,
++    con = NULL) {
+   runMosaicWithExport(
+     spec = spec,
+     specType = specType,
+@@ -27,6 +28,7 @@
+     title = title,
+     width = width,
+     height = height,
+-    selection_env = selection_env
++    selection_env = selection_env,
++    con = con
+   )
+ }
+diff -ruN base/R/mosaic.R new/R/mosaic.R
+--- a/R/mosaic.R	2026-09-16 21:42:52
++++ b/R/mosaic.R	2026-09-16 21:42:52
+@@ -10,17 +10,46 @@
+ #'
+ #' @param spec      JSON/YAML (as R list, text, or file) or ESM JS code (text or file).
+ #' @param specType  One of "auto" (default), "json", "yaml", or "esm".
+-#' @param data      Named list of data.frames to register in DuckDB.
++#' @param data      Named list of input tables. Each element is a data.frame
++#'   to register in DuckDB or, when `con` is supplied, a single SQL string
++#'   evaluated on `con`: with `backend = "r"` it is exposed as a temporary
++#'   view named after the element; with `backend = "wasm"` its result is
++#'   streamed from DuckDB into the browser payload without materialising the
++#'   rows in R. Optional for `backend = "r"` when `con` already holds the
++#'   tables the spec refers to.
+ #' @param backend   Database backend: "r" (default) for R DuckDB or "wasm" for browser WASM DuckDB.
+ #' @param data_transport How `backend = "wasm"` input tables are delivered to
+ #'   the browser. `"auto"` uses `"file"` when `data_dir` is supplied and
+ #'   otherwise falls back to `"inline"` for portable widgets; `"inline"` keeps
+ #'   the row-JSON path; `"file"` writes Arrow IPC files to `data_dir` and
+-#'   registers them in DuckDB-WASM by URL.
+-#' @param data_dir  Directory for `"file"` transport. Serve or save the widget
+-#'   from the same directory so relative URLs resolve.
++#'   registers them in DuckDB-WASM by URL. SQL-string elements of `data` are
++#'   exported as Arrow IPC streams when DuckDB can write them (the community
++#'   'nanoarrow' extension, else record-batch streaming through the 'arrow'
++#'   package) and otherwise as Parquet files; the widget payload records the
++#'   method used per table under `input_exports`. Set
++#'   `options(rMosaic.export_methods = ...)` to a subset of
++#'   `c("copy_arrows", "record_batch", "copy_parquet")` to restrict the ladder.
++#'   The 'nanoarrow' extension is only loaded, never installed: on a connection
++#'   where it is absent the `copy_arrows` rung is skipped.
++#' @param data_dir  Directory for `"file"` transport; when omitted a session
++#'   temporary directory is used. The exported files travel with the widget as
++#'   an html dependency attachment, so the RStudio Viewer, Shiny and
++#'   `htmlwidgets::saveWidget(selfcontained = FALSE)` all resolve them
++#'   (`selfcontained = TRUE` is not supported for file transport).
+ #' @param width     CSS or pixel width (e.g. "100\%", "600px", or numeric).
+ #' @param height    CSS or pixel height.
++#' @param con       Optional `DBI::DBIConnection` to a DuckDB database. With
++#'   `backend = "r"` the widget queries this connection in place instead of
++#'   copying data into a fresh in-memory DuckDB, so tables that already live
++#'   in the database are never loaded into R; data.frames in `data` are still
++#'   written to it with `overwrite = TRUE`, replacing an existing table of the
++#'   same name. In a Shiny session the widget's query channel executes the SQL
++#'   the page sends, including `exec` statements, on this connection, so supply
++#'   a connection whose contents may change. rMosaic never disconnects a
++#'   supplied connection; only the connections it opens itself are closed when
++#'   the Shiny session ends. With
++#'   `backend = "wasm"` the connection is used solely to export the SQL-string
++#'   elements of `data`.
+ #' @return An htmlwidget that renders the Mosaic visualization.
+ #' @export
+ mosaic <- function(
+@@ -31,22 +60,33 @@
+     data_transport = c("auto", "file", "inline"),
+     data_dir = NULL,
+     width = NULL,
+-    height = NULL) {
++    height = NULL,
++    con = NULL) {
+   specType <- match.arg(specType)
+   backend <- match.arg(backend)
+   data_transport <- match.arg(data_transport)
++  con_supplied <- !is.null(con)
++  if (con_supplied && !inherits(con, "DBIConnection")) {
++    stop(
++      "'con' must be a DBI connection (DBIConnection), got: ", class(con)[1],
++      call. = FALSE
++    )
++  }
+   if (identical(data_transport, "auto")) {
+     data_transport <- if (!is.null(data_dir)) "file" else "inline"
+   }
+   if (identical(data_transport, "file")) {
++    if (is.null(data_dir)) data_dir <- .mosaic_session_data_dir("rmosaic-data-")
+     if (!is.character(data_dir) || length(data_dir) != 1L || !nzchar(data_dir)) {
+-      stop("'data_dir' is required when data_transport = 'file'.", call. = FALSE)
++      stop("'data_dir' must be a single directory path.", call. = FALSE)
+     }
+     if (!requireNamespace("arrow", quietly = TRUE)) {
+       stop("Package 'arrow' is required when data_transport = 'file'.", call. = FALSE)
+     }
+     dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+   }
++  .mosaic_reset_data_files()
++  on.exit(.mosaic_reset_data_files(), add = TRUE)
+ 
+   use_wasm <- backend == "wasm"
+   is_spec_file <- is.character(spec) && length(spec) == 1L && file.exists(spec)
+@@ -126,9 +166,11 @@
+     }
+   }
+ 
+-  # 4) Spin up DuckDB connection for R backend
+-  con <- NULL
+-  if (!use_wasm) {
++  # 4) Resolve the DuckDB connection for the R backend. A supplied connection
++  # is queried in place and stays owned by the caller; only a connection
++  # opened here may be disconnected later.
++  con_owned <- !use_wasm && !con_supplied
++  if (con_owned) {
+     con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+     try(DBI::dbExecute(con, "LOAD 'arrow';"), silent = TRUE)
+   }
+@@ -136,22 +178,44 @@
+   # 5) Handle data registration
+   # Process data differently depending on backend (R DuckDB vs browser WASM)
+   input_tables <- NULL
++  input_exports <- NULL
++  sql_sources <- character()
+   if (!is.null(data)) {
+     # Validate data input
+     if (!is.list(data)) {
+-      stop("'data' must be a named list of data.frames")
++      stop("'data' must be a named list of data.frames or SQL strings")
+     }
+     if (is.null(names(data)) || any(names(data) == "")) {
+       stop("All elements in 'data' list must be named")
+     }
+-
++    sql_sources <- names(data)[vapply(data, .mosaic_is_sql, logical(1))]
++    if (length(sql_sources) > 0L && !con_supplied) {
++      stop(sprintf(
++        "Element(s) %s in 'data' are SQL strings; supply 'con' (a DuckDB DBI connection) to run them.",
++        paste(sprintf("'%s'", sql_sources), collapse = ", ")
++      ), call. = FALSE)
++    }
++  }
++  if (use_wasm && con_supplied && length(sql_sources) == 0L) {
++    stop(
++      "'con' was supplied with backend = 'wasm' but 'data' has no SQL string ",
++      "elements to export from it; pass SQL strings in 'data' or drop 'con'.",
++      call. = FALSE
++    )
++  }
++  if (!is.null(data)) {
+     if (!use_wasm) {
+-      # R backend: register data.frames as DuckDB tables
++      # R backend: register data.frames as DuckDB tables and SQL strings as
++      # temporary views on the connection
+       for (nm in names(data)) {
+         df <- data[[nm]]
++        if (.mosaic_is_sql(df)) {
++          .mosaic_register_sql_view(con, nm, df)
++          next
++        }
+         if (!inherits(df, "data.frame")) {
+           stop(sprintf(
+-            "Element '%s' in data list must be a data.frame, got: %s",
++            "Element '%s' in data list must be a data.frame or a single SQL string, got: %s",
+             nm,
+             class(df)[1]
+           ))
+@@ -181,9 +245,15 @@
+       input_tables <- list()
+       for (nm in names(data)) {
+         df <- data[[nm]]
++        if (.mosaic_is_sql(df)) {
++          exported <- .mosaic_export_sql_table(con, df, nm, data_transport, data_dir)
++          input_tables[[nm]] <- exported$table
++          input_exports[[nm]] <- exported$export
++          next
++        }
+         if (!inherits(df, "data.frame")) {
+           stop(sprintf(
+-            "Element '%s' in data list must be a data.frame, got: %s",
++            "Element '%s' in data list must be a data.frame or a single SQL string, got: %s",
+             nm,
+             class(df)[1]
+           ))
+@@ -215,6 +285,10 @@
+   if (!use_wasm && !is.null(session) && !is.null(con)) {
+     session$userData$mosaicConnections <-
+       c(session$userData$mosaicConnections, setNames(list(con), uid))
++    if (con_owned) {
++      session$userData$mosaicOwnedConnections <-
++        c(session$userData$mosaicOwnedConnections, setNames(list(con), uid))
++    }
+ 
+     shiny::observeEvent(
+       session$input[[paste0(uid, "_mosaic_query")]],
+@@ -245,10 +319,11 @@
+       ignoreNULL = TRUE
+     )
+ 
+-    # Cleanup
++    # Cleanup: only connections opened by mosaic() itself; a supplied
++    # connection stays open for its owner.
+     if (is.null(session$userData$.mosaicCleanup)) {
+       session$onSessionEnded(function() {
+-        lapply(session$userData$mosaicConnections, function(cnn) {
++        lapply(session$userData$mosaicOwnedConnections, function(cnn) {
+           try(DBI::dbDisconnect(cnn), silent = TRUE)
+         })
+       })
+@@ -265,17 +340,78 @@
+     useWasm = use_wasm,
+     input_tables = input_tables
+   )
++  # Only present when a SQL source was exported, so the payload of every
++  # pre-existing call shape is unchanged.
++  if (!is.null(input_exports)) {
++    widget_data$input_exports <- input_exports
++  }
+ 
++  data_dependency <- if (identical(data_transport, "file")) {
++    .mosaic_data_dependency(
++      .mosaic_recorded_data_files(), data_dir,
++      sprintf("%08x", sample.int(.Machine$integer.max, 1L))
++    )
++  } else NULL
++
+   htmlwidgets::createWidget(
+     name = "mosaic",
+     x = widget_data,
+     width = width,
+     height = height,
+     package = "rMosaic",
++    dependencies = if (is.null(data_dependency)) NULL else list(data_dependency),
+     sizingPolicy = htmlwidgets::sizingPolicy(browser.fill = TRUE)
+   )
+ }
+ 
++# Files written for `data_transport = "file"` during one mosaic() call. They
++# ship as an html dependency attachment so the relative URL in the payload
++# resolves in the RStudio Viewer, in Shiny and after saveWidget() into any
++# directory, not only when the page is served from `data_dir`.
++# An auto-created data directory is scoped to the Shiny session that renders the
++# widget: one directory per session instead of one per render, removed when the
++# session ends. Outside Shiny it is a session temporary directory as before.
++# Re-rendering a widget still writes a new payload into that directory; the
++# previous one is removed with the directory when the session ends.
++.mosaic_session_data_dir <- function(prefix) {
++  session <- if (requireNamespace("shiny", quietly = TRUE)) shiny::getDefaultReactiveDomain() else NULL
++  if (is.null(session)) return(tempfile(prefix))
++  existing <- session$userData$.mosaic_data_dir
++  if (!is.null(existing) && dir.exists(existing)) return(existing)
++  path <- tempfile(prefix)
++  dir.create(path, recursive = TRUE, showWarnings = FALSE)
++  session$userData$.mosaic_data_dir <- path
++  session$onSessionEnded(function() unlink(path, recursive = TRUE))
++  path
++}
++
++.mosaic_data_file_registry <- new.env(parent = emptyenv())
++.mosaic_data_file_registry$files <- character()
++
++.mosaic_reset_data_files <- function() {
++  .mosaic_data_file_registry$files <- character()
++  invisible(NULL)
++}
++
++.mosaic_record_data_file <- function(path) {
++  .mosaic_data_file_registry$files <- c(.mosaic_data_file_registry$files, path)
++  invisible(path)
++}
++
++.mosaic_recorded_data_files <- function() unique(.mosaic_data_file_registry$files)
++
++.mosaic_data_dependency <- function(files, data_dir, uid) {
++  files <- files[file.exists(files)]
++  if (!length(files)) return(NULL)
++  htmltools::htmlDependency(
++    name = paste0("mosaic-data-", uid),
++    version = as.character(utils::packageVersion("rMosaic")),
++    src = c(file = normalizePath(data_dir, winslash = "/", mustWork = TRUE)),
++    attachment = stats::setNames(basename(files), paste0("data", seq_along(files))),
++    all_files = FALSE
++  )
++}
++
+ # Keep exotic frames/columns on the original path: their subsetting methods
+ # and attributes are part of the R-facing and JSON serialization contracts.
+ .mosaic_rows <- function(df) {
+@@ -295,13 +431,150 @@
+   lapply(seq_len(nrow(df)), function(i) lapply(columns, `[`, i))
+ }
+ 
+-.mosaic_write_data_file <- function(raw_bytes, data_dir, name) {
++.mosaic_data_file_stem <- function(data_dir, name) {
+   dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+   safe_name <- gsub("[^A-Za-z0-9_-]+", "_", name)
+-  path <- file.path(
++  file.path(
+     data_dir,
+-    sprintf("mosaic_%s_%08x.arrows", safe_name, sample.int(.Machine$integer.max, 1L))
++    sprintf("mosaic_%s_%08x", safe_name, sample.int(.Machine$integer.max, 1L))
+   )
++}
++
++.mosaic_write_data_file <- function(raw_bytes, data_dir, name) {
++  path <- paste0(.mosaic_data_file_stem(data_dir, name), ".arrows")
++  on.exit(.mosaic_record_data_file(path), add = TRUE)
+   writeBin(raw_bytes, path)
+   list(`__arrow_url` = basename(path), `__arrow_format` = "stream")
++}
++
++.mosaic_is_sql <- function(x) {
++  is.character(x) && length(x) == 1L && !is.na(x) && nzchar(trimws(x))
++}
++
++# DuckDB rejects a trailing terminator inside COPY (...) and CREATE VIEW ... AS.
++.mosaic_strip_sql <- function(sql) {
++  sql <- sub("[[:space:];]+$", "", sql)
++  # DuckDB executes every statement in a string, so a second statement would
++  # run on the caller's connection instead of becoming part of the view.
++  if (grepl(";", sql, fixed = TRUE)) {
++    stop("A SQL data element must be a single statement (no ';' inside): ", sql, call. = FALSE)
++  }
++  sql
++}
++
++.mosaic_register_sql_view <- function(con, name, sql) {
++  statement <- sprintf(
++    "CREATE OR REPLACE TEMP VIEW %s AS %s",
++    DBI::dbQuoteIdentifier(con, name),
++    .mosaic_strip_sql(sql)
++  )
++  tryCatch(
++    DBI::dbExecute(con, statement),
++    error = function(e) {
++      stop(sprintf(
++        "Failed to register SQL view '%s' in DuckDB: %s",
++        name,
++        conditionMessage(e)
++      ), call. = FALSE)
++    }
++  )
++  invisible(name)
++}
++
++# Export ladder for SQL sources, fastest first. Every rung streams straight
++# from DuckDB to a file, so the result is never a data.frame in R.
++.mosaic_export_methods <- c("copy_arrows", "record_batch", "copy_parquet")
++
++.mosaic_export_query <- function(con, sql, path_stem,
++                                 methods = .mosaic_export_methods) {
++  methods <- match.arg(methods, .mosaic_export_methods, several.ok = TRUE)
++  sql <- .mosaic_strip_sql(sql)
++  failures <- character()
++  for (method in methods) {
++    format <- if (identical(method, "copy_parquet")) "parquet" else "arrows"
++    path <- paste0(path_stem, ".", format)
++    failure <- tryCatch(
++      {
++        switch(method,
++          copy_arrows = .mosaic_export_copy_arrows(con, sql, path),
++          record_batch = .mosaic_export_record_batch(con, sql, path),
++          copy_parquet = .mosaic_export_copy_parquet(con, sql, path)
++        )
++        NULL
++      },
++      error = function(e) conditionMessage(e)
++    )
++    if (is.null(failure)) {
++      return(list(path = path, format = format, method = method, failures = failures))
++    }
++    # A rung may have created a partial file before failing.
++    if (file.exists(path)) unlink(path)
++    failures[[method]] <- failure
++  }
++  stop(sprintf(
++    "Could not export SQL source with any DuckDB method:\n%s",
++    paste(sprintf("  %s: %s", names(failures), failures), collapse = "\n")
++  ), call. = FALSE)
++}
++
++# Community extension: INSTALL is a local no-op once it is present, so the
++# network is only touched on first use; on DuckDB builds without the
++# extension the error falls through to the next rung.
++.mosaic_export_copy_arrows <- function(con, sql, path) {
++  # Only load: installing extensions would mutate a caller-owned connection
++  # and touch the network. Without the extension the ladder moves on.
++  DBI::dbExecute(con, "LOAD nanoarrow")
++  DBI::dbExecute(con, sprintf(
++    "COPY (%s) TO %s (FORMAT ARROWS)", sql, DBI::dbQuoteString(con, path)
++  ))
++  invisible(path)
++}
++
++.mosaic_export_record_batch <- function(con, sql, path) {
++  if (!requireNamespace("arrow", quietly = TRUE)) {
++    stop("Package 'arrow' is required for record-batch streaming.", call. = FALSE)
++  }
++  res <- DBI::dbSendQuery(con, sql, arrow = TRUE)
++  on.exit(DBI::dbClearResult(res), add = TRUE)
++  reader <- duckdb::duckdb_fetch_record_batch(res)
++  arrow::write_ipc_stream(reader, path)
++  invisible(path)
++}
++
++.mosaic_export_copy_parquet <- function(con, sql, path) {
++  DBI::dbExecute(con, sprintf(
++    "COPY (%s) TO %s (FORMAT PARQUET)", sql, DBI::dbQuoteString(con, path)
++  ))
++  invisible(path)
++}
++
++.mosaic_export_sql_table <- function(con, sql, name, data_transport, data_dir) {
++  methods <- getOption("rMosaic.export_methods", .mosaic_export_methods)
++  if (identical(data_transport, "file")) {
++    exported <- .mosaic_export_query(
++      con, sql, .mosaic_data_file_stem(data_dir, name), methods = methods
++    )
++    .mosaic_record_data_file(exported$path)
++    table <- if (identical(exported$format, "parquet")) {
++      list(`__parquet_url` = basename(exported$path))
++    } else {
++      list(`__arrow_url` = basename(exported$path), `__arrow_format` = "stream")
++    }
++    file <- basename(exported$path)
++  } else {
++    exported <- .mosaic_export_query(con, sql, tempfile("mosaic_"), methods = methods)
++    on.exit(unlink(exported$path), add = TRUE)
++    bytes <- readBin(exported$path, what = "raw", n = file.size(exported$path))
++    encoded <- gsub("\n", "", jsonlite::base64_enc(bytes), fixed = TRUE)
++    table <- if (identical(exported$format, "parquet")) {
++      list(`__parquet_b64` = encoded)
++    } else {
++      encoded
++    }
++    file <- NULL
++  }
++  list(
++    table = table,
++    export = list(method = exported$method, format = exported$format, file = file)
++  )
+ }
+diff -ruN base/R/runMosaicApp.R new/R/runMosaicApp.R
+--- a/R/runMosaicApp.R	2026-05-28 09:52:01
++++ b/R/runMosaicApp.R	2026-09-16 21:42:52
+@@ -16,7 +16,8 @@
+     backend = c("r", "wasm"),
+     title = NULL,
+     width = "100%",
+-    height = "600px") {
++    height = "600px",
++    con = NULL) {
+   specType <- match.arg(specType)
+   backend <- match.arg(backend)
+ 
+@@ -49,7 +50,8 @@
+         data = data,
+         backend = backend,
+         width = width,
+-        height = height
++        height = height,
++        con = con
+       )
+     })
+   }
+diff -ruN base/R/runMosaicWithExport.R new/R/runMosaicWithExport.R
+--- a/R/runMosaicWithExport.R	2026-06-08 14:35:40
++++ b/R/runMosaicWithExport.R	2026-09-16 21:42:52
+@@ -20,7 +20,8 @@
+     title = NULL,
+     width = "100%",
+     height = "600px",
+-    selection_env = NULL) {
++    selection_env = NULL,
++    con = NULL) {
+   specType <- match.arg(specType)
+ 
+   app_options <- list()
+@@ -136,7 +137,8 @@
+         specType = specType,
+         data = data,
+         width = width,
+-        height = height
++        height = height,
++        con = con
+       )
+     })
+ 
+diff -ruN base/inst/htmlwidgets/mosaic.js new/inst/htmlwidgets/mosaic.js
+--- a/inst/htmlwidgets/mosaic.js	2026-05-23 21:05:48
++++ b/inst/htmlwidgets/mosaic.js	2026-09-16 21:42:52
+@@ -33,10 +33,46 @@
+   return columns;
+ }
+ 
+-async function fetchArrowIPC(url) {
++// A data file written for file transport travels with the widget as an html
++// dependency attachment, so the page may serve it from the dependency
++// directory rather than beside the HTML. Prefer the attachment link when the
++// page has one; fall back to the relative name.
++function resolveAttachmentUrl(name) {
++  if (typeof name !== 'string' || name === '') return name;
++  if (/^([a-z]+:)?\/\//i.test(name) || name.startsWith('data:')) return name;
++  try {
++    const links = document.querySelectorAll('link[rel="attachment"]');
++    for (const link of links) {
++      const href = link.getAttribute('href');
++      if (!href) continue;
++      if (href === name || href.endsWith('/' + name)) return href;
++    }
++  } catch (e) {
++    // document may be unavailable outside a browser
++  }
++    // saveWidget(selfcontained = TRUE) inlines attachments as data: URIs, which
++    // cannot be matched by name, so the page would fall back to the bare file
++    // name and 404. Say so rather than letting the layer render empty.
++    try {
++      const inlined = [...document.querySelectorAll('link[rel="attachment"]')]
++        .some(link => (link.getAttribute('href') || '').startsWith('data:'));
++      if (inlined) {
++        console.error('[mosaic] "' + name + '" cannot be resolved because this page ' +
++          'was saved with selfcontained = TRUE, which inlines the data file as a ' +
++          'data: URI. Save with htmlwidgets::saveWidget(selfcontained = FALSE) ' +
++          'for file transport.');
++      }
++    } catch (e) {
++      // document may be unavailable outside a browser
++    }
++  return name;
++}
++
++async function fetchFileBytes(rawUrl) {
++  const url = resolveAttachmentUrl(rawUrl);
+   const response = await fetch(url);
+   if (!response.ok) {
+-    throw new Error(`Failed to fetch Arrow IPC data from ${url}: ${response.status} ${response.statusText}`);
++    throw new Error(`Failed to fetch table data from ${url}: ${response.status} ${response.statusText}`);
+   }
+   return new Uint8Array(await response.arrayBuffer());
+ }
+@@ -45,6 +81,22 @@
+   return tableData && typeof tableData === 'object' && typeof tableData.__arrow_url === 'string';
+ }
+ 
++function tableIsParquetUrl(tableData) {
++  return tableData && typeof tableData === 'object' && typeof tableData.__parquet_url === 'string';
++}
++
++function tableIsParquetInline(tableData) {
++  return tableData && typeof tableData === 'object' && typeof tableData.__parquet_b64 === 'string';
++}
++
++function quoteIdentifier(name) {
++  return '"' + String(name).replace(/"/g, '""') + '"';
++}
++
++function quoteLiteral(value) {
++  return "'" + String(value).replace(/'/g, "''") + "'";
++}
++
+ function canDecodeArrowIPC() {
+   return window.flechette && typeof window.flechette.tableFromIPC === 'function';
+ }
+@@ -96,6 +148,36 @@
+       };
+     }
+ 
++    // DuckDB-WASM reads Parquet from its virtual file system, so the bytes are
++    // registered under a file name and copied into a table. registerFileBuffer
++    // transfers the buffer to the worker: bytes must not be reused afterwards.
++    async function loadParquetBytes(tableName, fileName, bytes) {
++      const db = await wasmConnector.getDuckDB();
++      // A unique registered name keeps two widgets that share a table name on
++      // one page from overwriting each other's buffer.
++      const registered = `${fileName}-${Math.random().toString(36).slice(2, 10)}.parquet`;
++      await db.registerFileBuffer(registered, bytes);
++      try {
++        const conn = await wasmConnector.getConnection();
++        await conn.query(
++          `CREATE TABLE ${quoteIdentifier(tableName)} AS SELECT * FROM read_parquet(${quoteLiteral(registered)})`
++        );
++      } finally {
++        // Once the table is materialised the payload is resident twice; drop
++        // the buffer so the worker keeps only the table.
++        try {
++          await db.dropFile(registered);
++        } catch (e) {
++          console.warn(`[mosaic] could not drop parquet buffer ${registered}`, e);
++        }
++      }
++    }
++
++    async function loadArrowBytes(tableName, ipcBytes) {
++      const conn = await wasmConnector.getConnection();
++      await conn.insertArrowFromIPCStream(ipcBytes, { name: tableName, create: true, schema: 'main' });
++    }
++
+     function registerHandler(wid) {
+       if (handlerRegistered) {
+         console.log(`[mosaic][${wid}] Handler already registered.`);
+@@ -235,10 +317,20 @@
+                 let tableData = x.input_tables[tableName];
+ 
+                 if (tableIsArrowUrl(tableData)) {
+-                  const ipcBytes = await fetchArrowIPC(tableData.__arrow_url);
+-                  const conn = await wasmConnector.getConnection();
+-                  await conn.insertArrowFromIPCStream(ipcBytes, { name: tableName, create: true, schema: 'main' });
++                  const ipcBytes = await fetchFileBytes(tableData.__arrow_url);
++                  await loadArrowBytes(tableName, ipcBytes);
+                   console.log(`[mosaic][${wid}] ✓ Loaded Arrow IPC table '${tableName}' into WASM DuckDB from ${tableData.__arrow_url}`);
++                } else if (tableIsParquetUrl(tableData)) {
++                  const parquetBytes = await fetchFileBytes(tableData.__parquet_url);
++                  await loadParquetBytes(tableName, tableData.__parquet_url, parquetBytes);
++                  console.log(`[mosaic][${wid}] Loaded Parquet table '${tableName}' into WASM DuckDB from ${tableData.__parquet_url}`);
++                } else if (typeof tableData === 'string') {
++                  // Inline transport of a DuckDB query exported from R as a base64 Arrow IPC stream.
++                  await loadArrowBytes(tableName, base64ToUint8Array(tableData));
++                  console.log(`[mosaic][${wid}] Loaded inline Arrow IPC table '${tableName}' into WASM DuckDB`);
++                } else if (tableIsParquetInline(tableData)) {
++                  await loadParquetBytes(tableName, `${tableName}.parquet`, base64ToUint8Array(tableData.__parquet_b64));
++                  console.log(`[mosaic][${wid}] Loaded inline Parquet table '${tableName}' into WASM DuckDB`);
+                 } else if (Array.isArray(tableData) && tableData.length > 0) {
+                   // Determine columns from the first row
+                   const columns = Object.keys(tableData[0]);
+diff -ruN base/man/mosaic.Rd new/man/mosaic.Rd
+--- a/man/mosaic.Rd	2026-05-28 09:52:01
++++ b/man/mosaic.Rd	2026-09-16 21:42:52
+@@ -12,7 +12,8 @@
+   data_transport = c("auto", "file", "inline"),
+   data_dir = NULL,
+   width = NULL,
+-  height = NULL
++  height = NULL,
++  con = NULL
+ )
+ }
+ \arguments{
+@@ -20,7 +21,13 @@
+ 
+ \item{specType}{One of "auto" (default), "json", "yaml", or "esm".}
+ 
+-\item{data}{Named list of data.frames to register in DuckDB.}
++\item{data}{Named list of input tables. Each element is a data.frame
++to register in DuckDB or, when `con` is supplied, a single SQL string
++evaluated on `con`: with `backend = "r"` it is exposed as a temporary
++view named after the element; with `backend = "wasm"` its result is
++streamed from DuckDB into the browser payload without materialising the
++rows in R. Optional for `backend = "r"` when `con` already holds the
++tables the spec refers to.}
+ 
+ \item{backend}{Database backend: "r" (default) for R DuckDB or "wasm" for browser WASM DuckDB.}
+ 
+@@ -28,14 +35,38 @@
+ the browser. `"auto"` uses `"file"` when `data_dir` is supplied and
+ otherwise falls back to `"inline"` for portable widgets; `"inline"` keeps
+ the row-JSON path; `"file"` writes Arrow IPC files to `data_dir` and
+-registers them in DuckDB-WASM by URL.}
++registers them in DuckDB-WASM by URL. SQL-string elements of `data` are
++exported as Arrow IPC streams when DuckDB can write them (the community
++'nanoarrow' extension, else record-batch streaming through the 'arrow'
++package) and otherwise as Parquet files; the widget payload records the
++method used per table under `input_exports`. Set
++`options(rMosaic.export_methods = ...)` to a subset of
++`c("copy_arrows", "record_batch", "copy_parquet")` to restrict the ladder.
++The 'nanoarrow' extension is only loaded, never installed: on a connection
++where it is absent the `copy_arrows` rung is skipped.}
+ 
+-\item{data_dir}{Directory for `"file"` transport. Serve or save the widget
+-from the same directory so relative URLs resolve.}
++\item{data_dir}{Directory for `"file"` transport; when omitted a session
++temporary directory is used. The exported files travel with the widget as
++an html dependency attachment, so the RStudio Viewer, Shiny and
++`htmlwidgets::saveWidget(selfcontained = FALSE)` all resolve them
++(`selfcontained = TRUE` is not supported for file transport).}
+ 
+ \item{width}{CSS or pixel width (e.g. "100\%", "600px", or numeric).}
+ 
+ \item{height}{CSS or pixel height.}
++
++\item{con}{Optional `DBI::DBIConnection` to a DuckDB database. With
++`backend = "r"` the widget queries this connection in place instead of
++copying data into a fresh in-memory DuckDB, so tables that already live
++in the database are never loaded into R; data.frames in `data` are still
++written to it with `overwrite = TRUE`, replacing an existing table of the
++same name. In a Shiny session the widget's query channel executes the SQL
++the page sends, including `exec` statements, on this connection, so supply
++a connection whose contents may change. rMosaic never disconnects a
++supplied connection; only the connections it opens itself are closed when
++the Shiny session ends. With
++`backend = "wasm"` the connection is used solely to export the SQL-string
++elements of `data`.}
+ }
+ \value{
+ An htmlwidget that renders the Mosaic visualization.
+diff -ruN base/man/runMosaicApp.Rd new/man/runMosaicApp.Rd
+--- a/man/runMosaicApp.Rd	2026-05-28 09:52:01
++++ b/man/runMosaicApp.Rd	2026-09-16 21:42:52
+@@ -11,7 +11,8 @@
+   backend = c("r", "wasm"),
+   title = NULL,
+   width = "100\%",
+-  height = "600px"
++  height = "600px",
++  con = NULL
+ )
+ }
+ \arguments{
+@@ -19,7 +20,13 @@
+ 
+ \item{specType}{One of "auto" (default), "json", "yaml", or "esm".}
+ 
+-\item{data}{Named list of data.frames to register in DuckDB.}
++\item{data}{Named list of input tables. Each element is a data.frame
++to register in DuckDB or, when `con` is supplied, a single SQL string
++evaluated on `con`: with `backend = "r"` it is exposed as a temporary
++view named after the element; with `backend = "wasm"` its result is
++streamed from DuckDB into the browser payload without materialising the
++rows in R. Optional for `backend = "r"` when `con` already holds the
++tables the spec refers to.}
+ 
+ \item{backend}{Database backend: "r" (default) for R DuckDB or "wasm" for browser WASM DuckDB.}
+ 
+@@ -28,6 +35,19 @@
+ \item{width}{CSS or pixel width (e.g. "100\%", "600px", or numeric).}
+ 
+ \item{height}{CSS or pixel height.}
++
++\item{con}{Optional `DBI::DBIConnection` to a DuckDB database. With
++`backend = "r"` the widget queries this connection in place instead of
++copying data into a fresh in-memory DuckDB, so tables that already live
++in the database are never loaded into R; data.frames in `data` are still
++written to it with `overwrite = TRUE`, replacing an existing table of the
++same name. In a Shiny session the widget's query channel executes the SQL
++the page sends, including `exec` statements, on this connection, so supply
++a connection whose contents may change. rMosaic never disconnects a
++supplied connection; only the connections it opens itself are closed when
++the Shiny session ends. With
++`backend = "wasm"` the connection is used solely to export the SQL-string
++elements of `data`.}
+ }
+ \value{
+ A Shiny application object.
+diff -ruN base/man/runMosaicExport.Rd new/man/runMosaicExport.Rd
+--- a/man/runMosaicExport.Rd	2026-06-02 01:24:38
++++ b/man/runMosaicExport.Rd	2026-09-16 21:42:52
+@@ -11,7 +11,8 @@
+   title = NULL,
+   width = "100\%",
+   height = "600px",
+-  selection_env = NULL
++  selection_env = NULL,
++  con = NULL
+ )
+ }
+ \arguments{
+@@ -19,7 +20,13 @@
+ 
+ \item{specType}{One of "auto" (default), "json", "yaml", or "esm".}
+ 
+-\item{data}{Named list of data.frames to register in DuckDB.}
++\item{data}{Named list of input tables. Each element is a data.frame
++to register in DuckDB or, when `con` is supplied, a single SQL string
++evaluated on `con`: with `backend = "r"` it is exposed as a temporary
++view named after the element; with `backend = "wasm"` its result is
++streamed from DuckDB into the browser payload without materialising the
++rows in R. Optional for `backend = "r"` when `con` already holds the
++tables the spec refers to.}
+ 
+ \item{title}{Optional page title}
+ 
+@@ -28,6 +35,19 @@
+ \item{height}{CSS or pixel height.}
+ 
+ \item{selection_env}{where to store extracted selections}
++
++\item{con}{Optional `DBI::DBIConnection` to a DuckDB database. With
++`backend = "r"` the widget queries this connection in place instead of
++copying data into a fresh in-memory DuckDB, so tables that already live
++in the database are never loaded into R; data.frames in `data` are still
++written to it with `overwrite = TRUE`, replacing an existing table of the
++same name. In a Shiny session the widget's query channel executes the SQL
++the page sends, including `exec` statements, on this connection, so supply
++a connection whose contents may change. rMosaic never disconnects a
++supplied connection; only the connections it opens itself are closed when
++the Shiny session ends. With
++`backend = "wasm"` the connection is used solely to export the SQL-string
++elements of `data`.}
+ }
+ \value{
+ A Shiny application object. When the user imports a selection, the
+diff -ruN base/man/runMosaicWithExport.Rd new/man/runMosaicWithExport.Rd
+--- a/man/runMosaicWithExport.Rd	2026-06-02 01:24:38
++++ b/man/runMosaicWithExport.Rd	2026-09-16 21:42:52
+@@ -11,7 +11,8 @@
+   title = NULL,
+   width = "100\%",
+   height = "600px",
+-  selection_env = NULL
++  selection_env = NULL,
++  con = NULL
+ )
+ }
+ \arguments{
+@@ -19,7 +20,13 @@
+ 
+ \item{specType}{One of "auto" (default), "json", "yaml", or "esm".}
+ 
+-\item{data}{Named list of data.frames to register in DuckDB.}
++\item{data}{Named list of input tables. Each element is a data.frame
++to register in DuckDB or, when `con` is supplied, a single SQL string
++evaluated on `con`: with `backend = "r"` it is exposed as a temporary
++view named after the element; with `backend = "wasm"` its result is
++streamed from DuckDB into the browser payload without materialising the
++rows in R. Optional for `backend = "r"` when `con` already holds the
++tables the spec refers to.}
+ 
+ \item{title}{Optional page title}
+ 
+@@ -28,6 +35,19 @@
+ \item{height}{CSS or pixel height.}
+ 
+ \item{selection_env}{Environment to store selections in}
++
++\item{con}{Optional `DBI::DBIConnection` to a DuckDB database. With
++`backend = "r"` the widget queries this connection in place instead of
++copying data into a fresh in-memory DuckDB, so tables that already live
++in the database are never loaded into R; data.frames in `data` are still
++written to it with `overwrite = TRUE`, replacing an existing table of the
++same name. In a Shiny session the widget's query channel executes the SQL
++the page sends, including `exec` statements, on this connection, so supply
++a connection whose contents may change. rMosaic never disconnects a
++supplied connection; only the connections it opens itself are closed when
++the Shiny session ends. With
++`backend = "wasm"` the connection is used solely to export the SQL-string
++elements of `data`.}
+ }
+ \value{
+ A Shiny application object. When the user imports a selection, the
+diff -ruN base/tests/browser/export-widgets.R new/tests/browser/export-widgets.R
+--- a/tests/browser/export-widgets.R	1969-12-31 19:00:00
++++ b/tests/browser/export-widgets.R	2026-09-16 21:42:52
+@@ -0,0 +1,96 @@
++# Writes one DuckDB-WASM widget per SQL export method into the directory given
++# as the first argument. wasm-payloads.cjs loads them in a real browser.
++# Usage: Rscript tests/browser/export-widgets.R /absolute/output-dir
++# Set RMOSAIC_SOURCE to a source checkout to test it instead of the installed
++# package.
++args <- commandArgs(trailingOnly = TRUE)
++stopifnot("Pass the output directory" = length(args) == 1L)
++out <- args[[1]]
++dir.create(out, recursive = TRUE, showWarnings = FALSE)
++out <- normalizePath(out)
++
++source_dir <- Sys.getenv("RMOSAIC_SOURCE", "")
++if (nzchar(source_dir)) {
++  pkgload::load_all(source_dir, quiet = TRUE)
++} else {
++  library(rMosaic)
++}
++
++rows <- 200L
++db_path <- file.path(out, "points.duckdb")
++unlink(db_path)
++con <- DBI::dbConnect(duckdb::duckdb(), dbdir = db_path)
++DBI::dbExecute(con, sprintf(paste(
++  "CREATE TABLE points AS",
++  "SELECT i::INTEGER AS id, sin(i / 7.0)::DOUBLE AS x, cos(i / 11.0)::DOUBLE AS y",
++  "FROM range(%d) t(i)"
++), rows))
++
++spec <- list(
++  plot = list(
++    list(mark = "dot", data = list(from = "points"), x = "x", y = "y", fill = "steelblue")
++  ),
++  width = 480,
++  height = 320
++)
++
++extension_available <- tryCatch(
++  {
++    DBI::dbExecute(con, "INSTALL nanoarrow FROM community; LOAD nanoarrow;")
++    TRUE
++  },
++  error = function(e) {
++    message("copy_arrows skipped: ", conditionMessage(e))
++    FALSE
++  }
++)
++
++cases <- list(
++  list(file = "arrows-copy.html", methods = "copy_arrows", transport = "file"),
++  list(file = "arrows-stream.html", methods = "record_batch", transport = "file"),
++  list(file = "parquet.html", methods = "copy_parquet", transport = "file"),
++  list(file = "inline-arrow.html", methods = "record_batch", transport = "inline"),
++  list(file = "inline-parquet.html", methods = "copy_parquet", transport = "inline")
++)
++if (!extension_available) {
++  cases <- Filter(function(case) !identical(case$methods, "copy_arrows"), cases)
++}
++
++# The browser payload must never come from a materialised data.frame.
++guard <- function(...) stop("dbGetQuery must not run for browser payloads", call. = FALSE)
++real_get_query <- DBI::dbGetQuery
++unlockBinding("dbGetQuery", asNamespace("DBI"))
++assign("dbGetQuery", guard, envir = asNamespace("DBI"))
++
++manifest <- lapply(cases, function(case) {
++  options(rMosaic.export_methods = case$methods)
++  widget <- mosaic(
++    spec,
++    con = con,
++    backend = "wasm",
++    data_transport = case$transport,
++    data_dir = if (identical(case$transport, "file")) out else NULL,
++    data = list(points = "SELECT id, x, y FROM points")
++  )
++  export <- widget$x$input_exports$points
++  stopifnot(identical(export$method, case$methods))
++  htmlwidgets::saveWidget(
++    widget, file.path(out, case$file), selfcontained = FALSE, libdir = "lib"
++  )
++  list(
++    file = case$file,
++    method = export$method,
++    format = export$format,
++    transport = case$transport,
++    payload_file = export$file
++  )
++})
++
++assign("dbGetQuery", real_get_query, envir = asNamespace("DBI"))
++DBI::dbDisconnect(con, shutdown = TRUE)
++jsonlite::write_json(
++  list(rows = rows, widgets = manifest),
++  file.path(out, "expected.json"),
++  auto_unbox = TRUE, pretty = TRUE, null = "null"
++)
++cat(sprintf("Wrote %d widgets to %s\n", length(manifest), out))
+diff -ruN base/tests/browser/wasm-payloads.cjs new/tests/browser/wasm-payloads.cjs
+--- a/tests/browser/wasm-payloads.cjs	1969-12-31 19:00:00
++++ b/tests/browser/wasm-payloads.cjs	2026-09-16 21:42:52
+@@ -0,0 +1,94 @@
++// Loads every widget written by export-widgets.R in headless Chromium over a
++// local http server (fetch() of relative URLs does not work from file://) and
++// checks that DuckDB-WASM built the table from the exported payload and that
++// the dot mark rendered one circle per row.
++// Usage: PLAYWRIGHT_ROOT=/dir/containing/node_modules node tests/browser/wasm-payloads.cjs /absolute/export-dir
++const assert = require('node:assert/strict');
++const fs = require('node:fs/promises');
++const path = require('node:path');
++const http = require('node:http');
++
++const playwrightRoot = process.env.PLAYWRIGHT_ROOT;
++assert(playwrightRoot, 'Set PLAYWRIGHT_ROOT to a directory whose node_modules contains playwright');
++const {chromium} = require(require.resolve('playwright', {paths: [playwrightRoot]}));
++
++const loadedLine = {
++  'file/arrows': "Loaded Arrow IPC table 'points'",
++  'file/parquet': "Loaded Parquet table 'points'",
++  'inline/arrows': "Loaded inline Arrow IPC table 'points'",
++  'inline/parquet': "Loaded inline Parquet table 'points'"
++};
++
++async function main() {
++  assert(process.argv[2], 'Pass the export directory written by export-widgets.R');
++  const root = await fs.realpath(process.argv[2]);
++  const expected = JSON.parse(await fs.readFile(path.join(root, 'expected.json'), 'utf8'));
++  const mime = {
++    '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
++    '.json': 'application/json', '.arrows': 'application/vnd.apache.arrow.stream',
++    '.parquet': 'application/octet-stream'
++  };
++  const server = http.createServer(async (req, res) => {
++    try {
++      const file = await fs.realpath(path.resolve(root, '.' + decodeURIComponent(new URL(req.url, 'http://localhost').pathname)));
++      if (!file.startsWith(root + path.sep)) { res.writeHead(403); res.end(); return; }
++      const bytes = await fs.readFile(file);
++      res.setHeader('Content-Type', mime[path.extname(file)] || 'application/octet-stream');
++      res.end(bytes);
++    } catch (err) {
++      res.writeHead(404);
++      res.end();
++    }
++  });
++  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
++  const base = `http://127.0.0.1:${server.address().port}`;
++  const browser = await chromium.launch({headless: true});
++  const reports = [];
++  try {
++    for (const widget of expected.widgets) {
++      const context = await browser.newContext({viewport: {width: 800, height: 600}});
++      const page = await context.newPage();
++      const errors = [];
++      const logs = [];
++      page.on('pageerror', e => errors.push(String(e)));
++      page.on('requestfailed', r => errors.push(r.url() + ': ' + (r.failure() || {}).errorText));
++      page.on('console', m => {
++        logs.push(m.text());
++        if (m.type() === 'error') errors.push(m.text());
++      });
++      await page.goto(`${base}/${widget.file}`, {waitUntil: 'load', timeout: 120000});
++      await page.waitForFunction(
++        rows => document.querySelectorAll('svg circle').length === rows,
++        expected.rows,
++        {timeout: 120000}
++      );
++      const circles = await page.evaluate(() => document.querySelectorAll('svg circle').length);
++      const line = loadedLine[`${widget.transport}/${widget.format}`];
++      assert(line, `unknown payload kind ${widget.transport}/${widget.format}`);
++      assert(logs.some(text => text.includes(line)), `${widget.file}: expected console line "${line}"`);
++      const requested = await page.evaluate(() =>
++        performance.getEntriesByType('resource').map(entry => entry.name.split('/').pop())
++      );
++      if (widget.transport === 'file') {
++        assert(requested.includes(widget.payload_file), `${widget.file}: browser must fetch ${widget.payload_file}`);
++      }
++      assert.deepEqual(errors, [], `${widget.file}: browser errors`);
++      await page.screenshot({path: path.join(root, widget.file.replace(/\.html$/, '.png'))});
++      reports.push({...widget, circles, browser: browser.version(), payload_requested: widget.transport === 'file'});
++      await context.close();
++    }
++    await fs.writeFile(path.join(root, 'browser-verification.json'), JSON.stringify(reports, null, 2) + '\n');
++    console.log(`PASS: ${reports.length} widgets rendered ${expected.rows} points each from DuckDB-WASM payloads`);
++    for (const report of reports) {
++      console.log(`  ${report.file}: ${report.transport}/${report.format} via ${report.method}, ${report.circles} circles`);
++    }
++  } finally {
++    await browser.close();
++    server.close();
++  }
++}
++
++main().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
+diff -ruN base/tests/testthat/test-con-reuse.R new/tests/testthat/test-con-reuse.R
+--- a/tests/testthat/test-con-reuse.R	1969-12-31 19:00:00
++++ b/tests/testthat/test-con-reuse.R	2026-09-16 21:42:52
+@@ -0,0 +1,511 @@
++# Reusing a caller-owned DuckDB connection in place, and streaming SQL sources
++# to the browser without materialising their rows in R.
++
++example_spec <- list(
++  plot = list(
++    list(mark = "dot", data = list(from = "points"), x = "x", y = "y")
++  )
++)
++
++widget_fields <- c("spec", "specType", "specText", "widgetId", "useWasm", "input_tables")
++
++legacy_rows <- function(df) {
++  lapply(seq_len(nrow(df)), function(i) as.list(df[i, , drop = FALSE]))
++}
++
++# A file-backed DuckDB holding a 'points' table, released when `code` returns.
++with_points_db <- function(code) {
++  path <- tempfile(fileext = ".duckdb")
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = path)
++  on.exit(
++    {
++      DBI::dbDisconnect(con, shutdown = TRUE)
++      unlink(path)
++    },
++    add = TRUE
++  )
++  DBI::dbExecute(con, paste(
++    "CREATE TABLE points AS",
++    "SELECT i::INTEGER AS id, (i * 0.25)::DOUBLE AS x, (i * 0.5)::DOUBLE AS y",
++    "FROM range(20) t(i)"
++  ))
++  code(con)
++}
++
++# Real observers, DuckDB and SQL; only the transport boundary is captured.
++with_mock_session <- function(code) {
++  session <- shiny::MockShinySession$new()
++  on.exit(if (!session$isEnded()) session$close(), add = TRUE)
++  messages <- list()
++  session$sendCustomMessage <- function(type, message) {
++    messages[[length(messages) + 1L]] <<- list(type = type, message = message)
++  }
++  code(session, function() messages)
++}
++
++ask_widget <- function(session, uid, sql, request) {
++  req <- list(type = "query", sql = sql, request = request)
++  do.call(session$setInputs, stats::setNames(list(req), paste0(uid, "_mosaic_query")))
++}
++
++count_connects <- function(env = parent.frame()) {
++  counter <- new.env()
++  counter$n <- 0L
++  real_connect <- DBI::dbConnect
++  testthat::local_mocked_bindings(
++    dbConnect = function(...) {
++      counter$n <- counter$n + 1L
++      real_connect(...)
++    },
++    .package = "DBI",
++    .env = env
++  )
++  counter
++}
++
++forbid_materialising <- function(env = parent.frame()) {
++  refuse <- function(...) {
++    stop("rows must not be materialised in R", call. = FALSE)
++  }
++  testthat::local_mocked_bindings(
++    dbGetQuery = refuse,
++    dbGetQueryArrow = refuse,
++    .package = "DBI",
++    .env = env
++  )
++}
++
++test_that("con must be a DBI connection", {
++  expect_error(mosaic(example_spec, con = 42), "DBIConnection")
++  expect_error(mosaic(example_spec, con = list(), backend = "wasm"), "DBIConnection")
++})
++
++test_that("R backend reuses a supplied connection without opening another", {
++  with_points_db(function(con) {
++    with_mock_session(function(session, messages) {
++      connects <- count_connects()
++      widget <- shiny::withReactiveDomain(session, {
++        mosaic(example_spec, con = con, backend = "r")
++      })
++      expect_identical(connects$n, 0L)
++      expect_named(widget$x, widget_fields)
++      expect_null(widget$x$input_tables)
++      expect_false(widget$x$useWasm)
++
++      uid <- widget$x$widgetId
++      expect_true(identical(session$userData$mosaicConnections[[uid]], con))
++      expect_null(session$userData$mosaicOwnedConnections)
++
++      session$flushReact()
++      ask_widget(session, uid, "SELECT count(*)::INTEGER AS n FROM points", "r1")
++      expect_identical(
++        messages()[[1]]$message,
++        list(request = "r1", data = list(list(n = 20L)))
++      )
++    })
++  })
++})
++
++test_that("a supplied connection survives widget creation and session end", {
++  with_points_db(function(con) {
++    with_mock_session(function(session, messages) {
++      shiny::withReactiveDomain(session, {
++        mosaic(example_spec, con = con, backend = "r")
++      })
++      expect_true(DBI::dbIsValid(con))
++      expect_identical(
++        DBI::dbGetQuery(con, "SELECT count(*)::INTEGER AS n FROM points")$n, 20L
++      )
++      session$close()
++      expect_true(session$isEnded())
++      expect_true(DBI::dbIsValid(con))
++      expect_identical(
++        DBI::dbGetQuery(con, "SELECT count(*)::INTEGER AS n FROM points")$n, 20L
++      )
++    })
++  })
++})
++
++test_that("connections opened by mosaic() are still closed at session end", {
++  with_mock_session(function(session, messages) {
++    connects <- count_connects()
++    widget <- shiny::withReactiveDomain(session, {
++      mosaic(
++        example_spec,
++        backend = "r",
++        data = list(points = data.frame(id = 1:3, x = 1:3, y = 3:1))
++      )
++    })
++    expect_identical(connects$n, 1L)
++    uid <- widget$x$widgetId
++    owned <- session$userData$mosaicOwnedConnections[[uid]]
++    expect_true(identical(owned, session$userData$mosaicConnections[[uid]]))
++    expect_true(DBI::dbIsValid(owned))
++    session$close()
++    expect_false(DBI::dbIsValid(owned))
++  })
++})
++
++test_that("data supplied with con is registered into con", {
++  with_points_db(function(con) {
++    extra <- data.frame(id = 1:3, label = factor(c("a", "b", "c")))
++    widget <- mosaic(
++      example_spec,
++      con = con,
++      backend = "r",
++      data = list(extra = extra, subset = "SELECT * FROM points WHERE id < 5;")
++    )
++    expect_named(widget$x, widget_fields)
++    expect_null(widget$x$input_tables)
++    expect_true(DBI::dbExistsTable(con, "extra"))
++    expect_equal(
++      DBI::dbGetQuery(con, "SELECT id, label FROM extra ORDER BY id"),
++      data.frame(id = 1:3, label = c("a", "b", "c"))
++    )
++    expect_identical(
++      DBI::dbGetQuery(con, "SELECT count(*)::INTEGER AS n FROM subset")$n, 5L
++    )
++    # SQL sources are temporary views: nothing is persisted into the database.
++    expect_true(
++      "subset" %in% DBI::dbGetQuery(con, "SELECT view_name FROM duckdb_views() WHERE temporary")$view_name
++    )
++    expect_false(
++      "subset" %in% DBI::dbGetQuery(con, "SELECT table_name FROM duckdb_tables()")$table_name
++    )
++  })
++})
++
++test_that("SQL strings without con error clearly", {
++  expect_error(
++    mosaic(example_spec, data = list(points = "SELECT 1"), backend = "r"),
++    "supply 'con'"
++  )
++  expect_error(
++    mosaic(example_spec, data = list(points = "SELECT 1"), backend = "wasm"),
++    "supply 'con'"
++  )
++})
++
++test_that("wasm with con but no SQL sources errors clearly", {
++  with_points_db(function(con) {
++    expect_error(mosaic(example_spec, con = con, backend = "wasm"), "no SQL string")
++    expect_error(
++      mosaic(
++        example_spec,
++        con = con,
++        backend = "wasm",
++        data = list(points = data.frame(x = 1, y = 2))
++      ),
++      "no SQL string"
++    )
++  })
++})
++
++test_that("wasm file transport streams a SQL source to one file without dbGetQuery", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    forbid_materialising()
++    expect_error(DBI::dbGetQuery(con, "SELECT 1"), "materialised")
++    dir <- tempfile("mosaic-export-")
++    on.exit(unlink(dir, recursive = TRUE), add = TRUE)
++
++    widget <- mosaic(
++      example_spec,
++      con = con,
++      backend = "wasm",
++      data_transport = "file",
++      data_dir = dir,
++      data = list(points = "SELECT id, x, y FROM points WHERE id < 10;")
++    )
++    files <- list.files(dir)
++    expect_length(files, 1L)
++    expect_named(widget$x, c(widget_fields, "input_exports"))
++    expect_null(widget$x$spec$data)
++
++    entry <- widget$x$input_tables$points
++    export <- widget$x$input_exports$points
++    expect_true(export$method %in% c("copy_arrows", "record_batch", "copy_parquet"))
++    expect_identical(export$file, files)
++    if (identical(export$format, "parquet")) {
++      expect_identical(export$method, "copy_parquet")
++      expect_identical(entry, list(`__parquet_url` = files))
++      tbl <- arrow::read_parquet(file.path(dir, files))
++    } else {
++      expect_identical(export$format, "arrows")
++      expect_identical(entry, list(`__arrow_url` = files, `__arrow_format` = "stream"))
++      tbl <- arrow::read_ipc_stream(file.path(dir, files))
++    }
++    expect_identical(names(tbl), c("id", "x", "y"))
++    expect_identical(nrow(tbl), 10L)
++    expect_identical(tbl$id, 0:9)
++  })
++})
++
++test_that("wasm inline transport carries the exported bytes as base64", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    forbid_materialising()
++    widget <- mosaic(
++      example_spec,
++      con = con,
++      backend = "wasm",
++      data_transport = "inline",
++      data = list(points = "SELECT id FROM points WHERE id >= 15")
++    )
++    entry <- widget$x$input_tables$points
++    export <- widget$x$input_exports$points
++    expect_null(export$file)
++    if (identical(export$format, "parquet")) {
++      expect_named(entry, "__parquet_b64")
++      expect_false(grepl("\n", entry$`__parquet_b64`, fixed = TRUE))
++      tbl <- arrow::read_parquet(jsonlite::base64_dec(entry$`__parquet_b64`))
++    } else {
++      expect_type(entry, "character")
++      expect_false(grepl("\n", entry, fixed = TRUE))
++      tbl <- arrow::read_ipc_stream(jsonlite::base64_dec(entry))
++    }
++    expect_identical(tbl$id, 15:19)
++  })
++})
++
++test_that("COPY (FORMAT ARROWS) rung writes a readable Arrow IPC stream", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    tryCatch(
++      DBI::dbExecute(con, "INSTALL nanoarrow FROM community; LOAD nanoarrow;"),
++      error = function(e) skip(paste("nanoarrow extension unavailable:", conditionMessage(e)))
++    )
++    forbid_materialising()
++    exported <- .mosaic_export_query(
++      con, "SELECT * FROM points;", tempfile("rung-"), methods = "copy_arrows"
++    )
++    on.exit(unlink(exported$path), add = TRUE)
++    expect_identical(exported$method, "copy_arrows")
++    expect_identical(exported$format, "arrows")
++    expect_identical(exported$failures, character())
++    expect_match(exported$path, "\\.arrows$")
++    tbl <- arrow::read_ipc_stream(exported$path)
++    expect_identical(names(tbl), c("id", "x", "y"))
++    expect_identical(tbl$id, 0:19)
++  })
++})
++
++test_that("record-batch rung streams through arrow and releases the result", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    forbid_materialising()
++    exported <- .mosaic_export_query(
++      con, "SELECT * FROM points", tempfile("rung-"), methods = "record_batch"
++    )
++    on.exit(unlink(exported$path), add = TRUE)
++    expect_identical(exported$method, "record_batch")
++    expect_identical(exported$format, "arrows")
++    tbl <- arrow::read_ipc_stream(exported$path)
++    expect_identical(tbl$id, 0:19)
++    # The result set was cleared, so the connection accepts another query.
++    expect_equal(DBI::dbExecute(con, "CREATE TEMP TABLE after_stream AS SELECT 1 AS v"), 1)
++  })
++})
++
++test_that("Parquet rung writes a readable Parquet file", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    forbid_materialising()
++    exported <- .mosaic_export_query(
++      con, "SELECT * FROM points", tempfile("rung-"), methods = "copy_parquet"
++    )
++    on.exit(unlink(exported$path), add = TRUE)
++    expect_identical(exported$method, "copy_parquet")
++    expect_identical(exported$format, "parquet")
++    expect_match(exported$path, "\\.parquet$")
++    tbl <- arrow::read_parquet(exported$path)
++    expect_identical(tbl$id, 0:19)
++  })
++})
++
++test_that("the export ladder falls through and keeps every failure reason", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    forbid_materialising()
++    testthat::local_mocked_bindings(
++      .mosaic_export_copy_arrows = function(con, sql, path) stop("no nanoarrow here"),
++      .package = "rMosaic"
++    )
++    exported <- .mosaic_export_query(con, "SELECT * FROM points", tempfile("fall-"))
++    on.exit(unlink(exported$path), add = TRUE)
++    expect_identical(exported$method, "record_batch")
++    expect_identical(exported$failures, c(copy_arrows = "no nanoarrow here"))
++    expect_identical(nrow(arrow::read_ipc_stream(exported$path)), 20L)
++
++    testthat::local_mocked_bindings(
++      .mosaic_export_record_batch = function(con, sql, path) stop("no arrow here"),
++      .package = "rMosaic"
++    )
++    exported <- .mosaic_export_query(con, "SELECT * FROM points", tempfile("fall-"))
++    on.exit(unlink(exported$path), add = TRUE)
++    expect_identical(exported$method, "copy_parquet")
++    expect_identical(
++      exported$failures,
++      c(copy_arrows = "no nanoarrow here", record_batch = "no arrow here")
++    )
++
++    stem <- tempfile("fall-")
++    expect_error(
++      .mosaic_export_query(con, "SELECT * FROM missing_table", stem),
++      "copy_arrows: no nanoarrow here.*record_batch: no arrow here.*copy_parquet: "
++    )
++    expect_false(file.exists(paste0(stem, ".parquet")))
++  })
++})
++
++test_that("options(rMosaic.export_methods) restricts the ladder from mosaic()", {
++  skip_if_not_installed("arrow")
++  with_points_db(function(con) {
++    forbid_materialising()
++    old <- options(rMosaic.export_methods = "copy_parquet")
++    on.exit(options(old), add = TRUE)
++    dir <- tempfile("mosaic-parquet-")
++    on.exit(unlink(dir, recursive = TRUE), add = TRUE)
++
++    widget <- mosaic(
++      example_spec,
++      con = con,
++      backend = "wasm",
++      data_dir = dir,
++      data = list(points = "SELECT id, x, y FROM points")
++    )
++    files <- list.files(dir)
++    expect_length(files, 1L)
++    expect_match(files, "^mosaic_points_[0-9a-f]{8}\\.parquet$")
++    expect_identical(widget$x$input_tables$points, list(`__parquet_url` = files))
++    expect_identical(
++      widget$x$input_exports$points,
++      list(method = "copy_parquet", format = "parquet", file = files)
++    )
++    expect_identical(arrow::read_parquet(file.path(dir, files))$id, 0:19)
++
++    inline <- mosaic(
++      example_spec,
++      con = con,
++      backend = "wasm",
++      data_transport = "inline",
++      data = list(points = "SELECT id FROM points WHERE id < 3")
++    )
++    expect_named(inline$x$input_tables$points, "__parquet_b64")
++    expect_identical(
++      arrow::read_parquet(jsonlite::base64_dec(inline$x$input_tables$points$`__parquet_b64`))$id,
++      0:2
++    )
++    expect_identical(inline$x$input_exports$points$method, "copy_parquet")
++  })
++})
++
++test_that("con = NULL keeps the existing widget contract", {
++  df <- data.frame(id = 1:3, x = c(0.5, 1.5, 2.5), y = c("a", "b", "c"))
++
++  widget <- mosaic(example_spec, data = list(points = df), backend = "r")
++  expect_named(widget$x, widget_fields)
++  expect_false(widget$x$useWasm)
++  expect_null(widget$x$input_tables)
++  expect_null(widget$x$spec$data)
++
++  inline <- mosaic(
++    example_spec,
++    data = list(points = df),
++    backend = "wasm",
++    data_transport = "inline"
++  )
++  expect_named(inline$x, widget_fields)
++  expect_true(inline$x$useWasm)
++  expect_identical(inline$x$input_tables$points, legacy_rows(df))
++
++  expect_error(
++    mosaic(example_spec, data = list(points = 1:3), backend = "r"),
++    "must be a data.frame"
++  )
++  expect_error(mosaic(example_spec, data = list(df), backend = "wasm"), "must be named")
++
++  skip_if_not_installed("arrow")
++  local({
++    dir <- tempfile("legacy-")
++    on.exit(unlink(dir, recursive = TRUE), add = TRUE)
++    filed <- mosaic(example_spec, data = list(points = df), backend = "wasm", data_dir = dir)
++    files <- list.files(dir)
++    expect_length(files, 1L)
++    expect_match(files, "^mosaic_points_[0-9a-f]{8}\\.arrows$")
++    expect_named(filed$x, widget_fields)
++    expect_identical(
++      filed$x$input_tables$points,
++      list(`__arrow_url` = files, `__arrow_format` = "stream")
++    )
++    expect_identical(arrow::read_ipc_stream(file.path(dir, files))$id, 1:3)
++  })
++})
++
++
++test_that("a SQL data element must be a single statement", {
++  db <- tempfile(fileext = ".duckdb")
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = db)
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
++  DBI::dbWriteTable(con, "victim", data.frame(x = 1))
++  spec <- list(plot = list(list(mark = "dot", data = list(from = "points"), x = "x", y = "y")))
++  expect_error(
++    mosaic(spec, con = con, backend = "r", data = list(points = "SELECT 1 AS x, 2 AS y; DROP TABLE victim")),
++    "single statement")
++  expect_true(DBI::dbExistsTable(con, "victim"))
++  expect_error(
++    mosaic(spec, con = con, backend = "wasm", data_transport = "file", data_dir = tempfile("mosaic_sql_"),
++           data = list(points = "SELECT 1 AS x, 2 AS y; DROP TABLE victim")),
++    "single statement")
++  expect_true(DBI::dbExistsTable(con, "victim"))
++  # A trailing semicolon alone is still accepted.
++  widget <- mosaic(spec, con = con, backend = "r", data = list(points = "SELECT 1 AS x, 2 AS y;"))
++  expect_s3_class(widget, "htmlwidget")
++})
++
++test_that("wasm file transport ships exports as a widget dependency attachment", {
++  skip_if_not_installed("arrow")
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
++  DBI::dbExecute(con, "CREATE TABLE points AS SELECT i AS id, i * 1.5 AS x FROM range(1000) t(i)")
++  data_dir <- tempfile("rmosaic_attach_"); dir.create(data_dir)
++  spec <- list(plot = list(list(mark = "dot", data = list(from = "points"), x = "x", y = "id")))
++  w <- mosaic(spec, data = list(points = "SELECT id, x FROM points"), backend = "wasm",
++              data_transport = "file", data_dir = data_dir, con = con)
++  node <- w$x$input_tables$points
++  url <- node$`__arrow_url` %||% node$`__parquet_url`
++  expect_true(!is.null(url))
++
++  deps <- Filter(function(d) startsWith(d$name, "mosaic-data-"), w$dependencies)
++  expect_length(deps, 1L)
++  expect_identical(unname(deps[[1]]$attachment), url)
++
++  out <- tempfile("rmosaic_saved_"); dir.create(out)
++  html <- file.path(out, "widget.html")
++  htmlwidgets::saveWidget(w, html, selfcontained = FALSE)
++  expect_length(list.files(out, pattern = url, recursive = TRUE), 1L)
++  expect_false(file.exists(file.path(out, url)))
++
++  viewer <- tempfile("rmosaic_viewer_"); dir.create(viewer)
++  htmltools::save_html(htmltools::as.tags(w), file = file.path(viewer, "index.html"), libdir = "lib")
++  expect_length(list.files(file.path(viewer, "lib"), pattern = url, recursive = TRUE), 1L)
++})
++
++test_that("file transport works without data_dir", {
++  skip_if_not_installed("arrow")
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
++  DBI::dbExecute(con, "CREATE TABLE points AS SELECT i AS id FROM range(10) t(i)")
++  spec <- list(plot = list(list(mark = "dot", data = list(from = "points"), x = "id", y = "id")))
++  w <- mosaic(spec, data = list(points = "SELECT id FROM points"), backend = "wasm",
++              data_transport = "file", con = con)
++  deps <- Filter(function(d) startsWith(d$name, "mosaic-data-"), w$dependencies)
++  expect_length(deps, 1L)
++  expect_true(dir.exists(deps[[1]]$src$file))
++})
++
++test_that("the wrappers forward con to mosaic()", {
++  expect_true("con" %in% names(formals(runMosaicApp)))
++  expect_true("con" %in% names(formals(runMosaicWithExport)))
++  expect_true("con" %in% names(formals(runMosaicExport)))
++})
+diff -ruN base/tests/testthat.R new/tests/testthat.R
+--- a/tests/testthat.R	1969-12-31 19:00:00
++++ b/tests/testthat.R	2026-09-16 21:42:52
+@@ -0,0 +1,4 @@
++library(testthat)
++library(rMosaic)
++
++test_check("rMosaic")

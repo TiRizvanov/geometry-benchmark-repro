@@ -1,0 +1,7 @@
+{
+  "name": "dbviz-package-benchmarks",
+  "private": true,
+  "devDependencies": {
+    "playwright": "1.52.0"
+  }
+}

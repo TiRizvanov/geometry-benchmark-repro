@@ -3,7 +3,24 @@
 Reproducible benchmark scripts for the manuscript:
 **"dbVisuals: hardware-accelerated and interactive visualizations for spatial omics in R"**
 
-The two rendering backends benchmarked here are released on CRAN:
+## Current package measurements
+
+Follow [PACKAGE_BENCHMARKS.md](PACKAGE_BENCHMARKS.md) for the current setup,
+patch recipe, commands, validation and interpretation. The manuscript measures
+the R packages, not Canvas/WASM application performance. It uses explicitly
+labelled CRAN-plus-patch rMosaic 0.1.3.9001 and rDeckgl 0.1.0.9006 builds and
+a source-identified dbVisuals 0.1.0.9001, including JSON-export, row-conversion
+and DuckDB-streamed Arrow file transport with binary deck.gl binding. Point
+measurements use fresh R processes per size/replicate block for every eligible
+backend, with child provenance and external resource guards; the memory matrix
+samples peak physical footprint per workflow in fresh processes. This is
+independent startup, not a claim of long-running-session memory stability. Do
+not combine these results with earlier candidates or historical 5M timings.
+
+The sections below document archived experiments, not the current manuscript
+workflow. Do not substitute their old CSVs or timings for the new candidates.
+
+The base rendering packages are released on CRAN:
 [rDeckgl](https://cran.r-project.org/package=rDeckgl) and
 [rMosaic](https://cran.r-project.org/package=rMosaic).
 
@@ -50,10 +67,10 @@ install.packages("renv")
 renv::restore()
 ```
 
-`renv.lock` pins the exact package versions used for the published numbers,
-including `rDeckgl` and `rMosaic` at the commits current when the benchmarks
-were run. To benchmark the released CRAN versions instead, install them
-directly:
+The current `renv.lock` prepares the CRAN base for the patch recipe above.
+Archived runtime versions belong to their own manifests/commits. Installing
+unpatched CRAN packages is a different experiment and does not reproduce the
+current manuscript:
 
 ```r
 install.packages(c("rDeckgl", "rMosaic"))
@@ -75,11 +92,11 @@ Rscript benchmarks/point_backends/plot_benchmark_results.R \
   --in=benchmarks/point_backends/outputs
 ```
 
-### 1b. Startup-time Figure Benchmark (Figure 1C of the manuscript)
+### 1b. Archived startup-time figure benchmark
 
-Measures end-to-end time from the R call to visible marks, extending the point
-counts to 5M for `ggplot2` and `rDeckgl`. This is the run plotted as Figure 1C
-and the source of every point-rendering time quoted in the manuscript.
+This archived export workflow extends to 5M points for `ggplot2` and `rDeckgl`.
+It is not the current Figure 1C source. Current measurements explicitly sum
+construction, dependency-directory export and browser completion phases.
 
 Backend upper limits, set because the SVG and browser-local paths become
 impractical beyond them: `plotly_svg` and Mosaic SVG 50K, Mosaic Raster 500K,

@@ -493,7 +493,7 @@ fetch_with_phases <- function(con, query) {
   list(query_ms = send$elapsed_ms, transport_ms = fetch$elapsed_ms, data = fetch$value)
 }
 
-measure_browser_first_frame <- function(widget, timeout_ms, viewport_width, viewport_height) {
+measure_browser_first_frame <- function(widget, timeout_ms, viewport_width, viewport_height, expected_rows = n_rows_geom) {
   disabled <- list(
     ms = NA_real_,
     ok = FALSE,
@@ -545,6 +545,7 @@ measure_browser_first_frame <- function(widget, timeout_ms, viewport_width, view
   cmd <- c(
     shQuote(playwright_script),
     "--html", shQuote(html_path),
+    "--expected-rows", as.character(expected_rows),
     "--timeout-ms", as.character(timeout_ms),
     "--width", as.character(viewport_width),
     "--height", as.character(viewport_height)

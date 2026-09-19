@@ -55,6 +55,15 @@ browser_timeout <- as.numeric(pa("browser-timeout", "120000"))
 out_dir        <- pa("out", "benchmarks/point_backends/outputs_figures")
 figure_filter  <- pa("figure", "")
 run_status     <- pa("status", "pilot")
+html_selfcontained <- identical(tolower(pa("selfcontained", "true")), "true")
+isolate_replicates <- identical(tolower(pa("isolate-replicates", "false")), "true")
+# Per-backend upper bounds are experimental choices recorded in the manifest;
+# --caps=method:n,... overrides the defaults below for a run.
+cap_override <- pa("caps", "")
+replicate_id <- pa("replicate-id", "")
+replicate_ids <- if (nzchar(replicate_id)) as.integer(replicate_id) else seq_len(replicates)
+stopifnot(replicates >= 1L, all(replicate_ids %in% seq_len(replicates)),
+          !(isolate_replicates && nzchar(replicate_id)))
 # One resolution for the whole sweep. It used to drop to 72 dpi above 500K points,
 # about 4.3x fewer pixels, exactly at the crossover the manuscript cites (NEW-05).
 ggplot_dpi     <- as.numeric(pa("dpi", "150"))
@@ -76,15 +85,55 @@ if (nzchar(n_override)) all_n <- as.integer(strsplit(n_override, ",", fixed = TR
 
 # ── Backend definitions ──────────────────────────────────────────────────
 backends <- list()
+# Database-backed backends read the block's points table from a DuckDB file
+# through a read-only connection instead of an R data.frame; the file is
+# written outside every timed phase. Their exports go into the measurement's
+# own directory so relative Arrow/Parquet URLs resolve when served.
+# Every backend reads the block's table from the same read-only DuckDB file,
+# so the timed construction phase starts from identical inputs (REVIEW-01).
+db_backends <- c("ggplot2", "plotly_svg", "plotly_webgl", "mosaic_svg", "mosaic_raster",
+                 "rdeckgl", "rdeckgl_arrow", "dbvisuals")
+# One constant point colour and two columns (x, y) for every backend; earlier
+# runs coloured the static paths by an eight-level cluster column (REVIEW-02).
+point_colour <- "#4B8BBE"
+point_query <- "SELECT x, y FROM points"
+fetch_points <- function() DBI::dbGetQuery(block_env$con, point_query)
+# The deck.gl scene: at OrthographicView zoom 0 one world unit is one pixel,
+# which collapses N(0,1) coordinates into a few pixels of overdraw; zoom 6
+# (64 px per unit) spreads the cloud over the viewport, as in the memory
+# harness (REVIEW-03).
+deck_view_state <- list(target = list(0, 0, 0), zoom = 6)
+# macOS sleeps even under caffeinate when the machine runs on battery, which
+# inflates any measurement the sleep falls inside. The wall clock advances
+# across a sleep and the monotonic clock does not, so the pair bounds it.
+clock_pair <- function() {
+  out <- tryCatch(system2("python3", shQuote(file.path(repo_root, "benchmarks/lib/clock_pair.py")),
+                          stdout = TRUE), error = function(e) character(0))
+  if (!length(out)) return(c(NA_real_, NA_real_))
+  as.numeric(strsplit(trimws(out[[length(out)]]), " ")[[1]])
+}
+sleep_gap <- function(before, after) {
+  if (anyNA(before) || anyNA(after)) return(0)
+  max(0, (after[[1]] - before[[1]]) - (after[[2]] - before[[2]]))
+}
+
+load_avg_1m <- function() {
+  v <- tryCatch(system2("/usr/sbin/sysctl", c("-n", "vm.loadavg"), stdout = TRUE), error = function(e) "")
+  as.numeric(strsplit(trimws(gsub("[{}]", "", paste(v, collapse = " "))), "\\s+")[[1]][1])
+}
+block_env <- new.env(parent = emptyenv())
+block_env$con <- NULL
+block_env$export_dir <- NULL
 
 # ggplot2 — always available; max 5M (used in both figures)
 backends$ggplot2 <- list(
   max_n   = 5000000L,
   figures = c("svg", "gpu"),
   build   = function(df) {
-    p <- ggplot2::ggplot(df, ggplot2::aes(x = x, y = y, color = cluster)) +
-      ggplot2::geom_point(size = 0.3, alpha = 0.7, stroke = 0) +
-      ggplot2::theme_void() + ggplot2::guides(color = "none")
+    rows <- fetch_points()
+    p <- ggplot2::ggplot(rows, ggplot2::aes(x = x, y = y)) +
+      ggplot2::geom_point(colour = point_colour, size = 0.3, alpha = 0.7, stroke = 0) +
+      ggplot2::theme_void()
     list(type = "ggplot", obj = p)
   }
 )
@@ -96,10 +145,9 @@ if (has_pkg("plotly")) {
     figures = c("svg"),
     build   = function(df) {
       p <- plotly::plot_ly(
-        data = df, x = ~x, y = ~y,
-        type = "scatter", mode = "markers",
-        color = ~cluster, showlegend = FALSE,
-        marker = list(size = 4, opacity = 0.7)
+        data = fetch_points(), x = ~x, y = ~y,
+        type = "scatter", mode = "markers", showlegend = FALSE,
+        marker = list(size = 4, opacity = 0.7, color = point_colour)
       )
       list(type = "htmlwidget", obj = plotly::plotly_build(p))
     }
@@ -113,10 +161,9 @@ if (has_pkg("plotly")) {
     figures = c("gpu"),
     build   = function(df) {
       p <- plotly::plot_ly(
-        data = df, x = ~x, y = ~y,
-        type = "scattergl", mode = "markers",
-        color = ~cluster, showlegend = FALSE,
-        marker = list(size = 4, opacity = 0.7)
+        data = fetch_points(), x = ~x, y = ~y,
+        type = "scattergl", mode = "markers", showlegend = FALSE,
+        marker = list(size = 4, opacity = 0.7, color = point_colour)
       )
       list(type = "htmlwidget", obj = plotly::plotly_build(p))
     }
@@ -140,7 +187,7 @@ if (has_pkg("rMosaic")) {
       )
       list(type = "htmlwidget", obj = rMosaic::mosaic(
         spec = spec,
-        data = list(points = as.data.frame(df[, c("x", "y")])),
+        data = list(points = fetch_points()),
         backend = "wasm"
       ))
     }
@@ -173,7 +220,7 @@ if (has_pkg("rMosaic")) {
       )
       list(type = "htmlwidget", obj = rMosaic::mosaic(
         spec = spec,
-        data = list(points = as.data.frame(df[, c("x", "y")])),
+        data = list(points = fetch_points()),
         backend = "wasm"
       ))
     }
@@ -187,27 +234,123 @@ if (has_pkg("rDeckgl")) {
     figures = c("gpu"),
     build   = function(df) {
       spec <- list(
-        initialViewState = list(target = list(mean(df$x), mean(df$y), 0), zoom = 0),
+        initialViewState = deck_view_state,
         views = list(list("@@type" = "OrthographicView", controller = TRUE, flipY = FALSE)),
         layers = list(list(
           # A bare table name is not a data node rDeckgl resolves: deck.gl treats the
           # string as a URL and the layer renders zero rows (POINT-01/NEW-01).
           "@@type" = "ScatterplotLayer", id = "points",
-          data = list(type = "duckdb", query = "SELECT x, y FROM points"),
+          data = list(type = "duckdb", query = point_query),
+          getPosition = "@@=[x, y, 0]", getRadius = 2, radiusUnits = "pixels",
+          getFillColor = list(75, 139, 190, 180), pickable = FALSE
+        ))
+      )
+      # Query the block's file through the shared connection; rows are hydrated
+      # into the widget as JSON (the historical default pathway).
+      list(type = "htmlwidget", obj = rDeckgl::deckgl(spec = spec, con = block_env$con))
+    }
+  )
+}
+
+# rDeckgl, Arrow transport — the query result is streamed by DuckDB into a file
+# next to the widget and bound in the browser as binary attributes.
+if (has_pkg("rDeckgl")) {
+  backends$rdeckgl_arrow <- list(
+    max_n   = 20000000L,
+    figures = c("gpu"),
+    build   = function(df) {
+      spec <- list(
+        initialViewState = deck_view_state,
+        views = list(list("@@type" = "OrthographicView", controller = TRUE, flipY = FALSE)),
+        layers = list(list(
+          "@@type" = "ScatterplotLayer", id = "points",
+          data = list(type = "duckdb", query = point_query, format = "arrow"),
           getPosition = "@@=[x, y, 0]", getRadius = 2, radiusUnits = "pixels",
           getFillColor = list(75, 139, 190, 180), pickable = FALSE
         ))
       )
       list(type = "htmlwidget", obj = rDeckgl::deckgl(
-        spec = spec,
-        data = list(points = as.data.frame(df[, c("x", "y", "cluster")]))
+        spec = spec, con = block_env$con,
+        data_transport = "file", data_dir = block_env$export_dir
       ))
     }
   )
 }
 
+# dbVisuals combined viewer (Mosaic + deck.gl over one DuckDB-WASM), Arrow
+# file transport from the R-side DuckDB connection.
+if (has_pkg("dbVisuals")) {
+  backends$dbvisuals <- list(
+    max_n   = 20000000L,
+    figures = c("gpu"),
+    build   = function(df) {
+      spec <- dbVisuals::mgl_spec(
+        data = list(points = dbVisuals::mgl_data(type = "duckdb",
+          query = point_query, format = "arrow")),
+        hconcat = list(dbVisuals::mgl_deckgl(
+          id = "main", width = 800, height = 600, tools = character(0),
+          initialViewState = deck_view_state,
+          layers = list(list(
+            "@@type" = "ScatterplotLayer", id = "points", data = "points",
+            getPosition = "@@=[x, y]", getRadius = 2, radiusUnits = "pixels",
+            getFillColor = c(75L, 139L, 190L, 180L), pickable = FALSE
+          ))
+        ))
+      )
+      list(type = "htmlwidget", obj = dbVisuals::mosaic_gl(
+        spec, con = block_env$con,
+        data_transport = "file", data_dir = block_env$export_dir
+      ))
+    }
+  )
+}
+
+if (nzchar(cap_override)) {
+  for (pair in strsplit(cap_override, ",", fixed = TRUE)[[1]]) {
+    parts <- strsplit(pair, ":", fixed = TRUE)[[1]]
+    stopifnot(length(parts) == 2L)
+    if (!parts[[1]] %in% names(backends)) {
+      cat("Cap override ignored for unavailable backend:", parts[[1]], "\n")
+      next
+    }
+    backends[[parts[[1]]]]$max_n <- as.integer(parts[[2]])
+  }
+}
+backend_caps <- vapply(backends, function(b) b$max_n, integer(1))
+
+# Write the block's points into a DuckDB file and open it read-only for the
+# database-backed backends. Returns NULL when none of them is active.
+open_block_db <- function(df, active) {
+  if (!any(active %in% db_backends)) return(NULL)
+  path <- tempfile(fileext = ".duckdb")
+  writer <- DBI::dbConnect(duckdb::duckdb(), dbdir = path)
+  DBI::dbWriteTable(writer, "points", as.data.frame(df[, c("x", "y", "cluster")]))
+  DBI::dbExecute(writer, "CHECKPOINT")
+  DBI::dbDisconnect(writer, shutdown = TRUE)
+  block_env$con <- DBI::dbConnect(duckdb::duckdb(), dbdir = path, read_only = TRUE)
+  path
+}
+close_block_db <- function(path) {
+  if (is.null(path)) return(invisible())
+  try(DBI::dbDisconnect(block_env$con, shutdown = TRUE), silent = TRUE)
+  block_env$con <- NULL
+  unlink(c(path, paste0(path, ".wal")))
+}
+
+# Which DuckDB export rung produced a widget's payload (file-transport backends only).
+export_method_of <- function(widget) {
+  if (is.null(widget) || !identical(widget$type, "htmlwidget")) return(NA_character_)
+  x <- widget$obj$x
+  node <- tryCatch(x$spec$layers[[1]]$data$`__export_method`, error = function(e) NULL)
+  if (is.null(node)) node <- tryCatch(x$dataEnv[[1]]$exportMethod, error = function(e) NULL)
+  if (is.null(node)) NA_character_ else as.character(node)
+}
+
 cat("Backends:", paste(names(backends), collapse = ", "), "\n")
 cat("Replicates:", replicates, "| Timeout:", timeout_sec, "s\n\n")
+
+repo_root <- normalizePath(file.path(dirname(gsub("~+~", " ",
+  sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[[1]]), fixed = TRUE)), "..", ".."))
 
 # ── Data generation ──────────────────────────────────────────────────────
 make_points <- function(n, seed) {
@@ -240,9 +383,13 @@ measure_browser <- function(widget, html_path, expected_rows) {
   # saveWidget() is a real phase of the browser path and used to sit outside every
   # reported time (POINT-03); it costs seconds once the layer carries data.
   t0 <- proc.time()
-  htmlwidgets::saveWidget(widget$obj, html_path, selfcontained = TRUE)
+  htmlwidgets::saveWidget(widget$obj, html_path, selfcontained = html_selfcontained)
   save_ms <- (proc.time() - t0)[["elapsed"]] * 1000
-  payload_bytes <- file.info(html_path)$size
+  # Bytes the workflow wrote for this widget: the HTML plus any Arrow/Parquet
+  # data files beside it; the shared dependency directory is excluded.
+  export_files <- list.files(dirname(html_path), full.names = TRUE)
+  export_files <- export_files[!file.info(export_files)$isdir]
+  payload_bytes <- sum(file.info(export_files)$size)
 
   fail <- function(msg) list(
     render_ms = NA_real_, save_ms = save_ms, success = FALSE,
@@ -253,7 +400,9 @@ measure_browser <- function(widget, html_path, expected_rows) {
   # Keep the child's stderr. Every failure used to collapse to "render_failed", so a
   # crashed browser, a timeout and a missing script were indistinguishable (NEW-09).
   stderr_file <- tempfile(fileext = ".err")
-  cmd <- sprintf("node %s %s %d %d 2> %s",
+  # Every backend is loaded over a local HTTP server rooted at its export
+  # directory (RStudio Viewer semantics); relative data URLs need it.
+  cmd <- sprintf("node %s %s %d %d --serve 2> %s",
                   shQuote(pw_script), shQuote(html_path),
                   as.integer(browser_timeout), as.integer(expected_rows),
                   shQuote(stderr_file))
@@ -265,7 +414,8 @@ measure_browser <- function(widget, html_path, expected_rows) {
   child_stderr <- if (file.exists(stderr_file)) {
     paste(readLines(stderr_file, warn = FALSE), collapse = " | ")
   } else ""
-  unlink(c(html_path, stderr_file))
+  unlink(stderr_file)
+  unlink(dirname(html_path), recursive = TRUE)
 
   if (length(json_out) == 0 || is.na(json_out[1]))
     return(fail(if (nzchar(child_stderr)) child_stderr else "detector produced no output"))
@@ -295,6 +445,54 @@ raw_path <- file.path(out_dir, "figures_raw.csv")
 header_written <- FALSE
 all_results <- list()
 
+if (isolate_replicates) {
+  # Fresh R state per size/replicate prevents earlier cases' allocator history
+  # from changing later startup measurements. Every backend follows the same
+  # policy; the child retains the original seed, warmup and rotated order.
+  child_root <- paste0(out_dir, "_shards")
+  stopifnot(!dir.exists(child_root))
+  dir.create(child_root, recursive = TRUE)
+  # Preserve the working relative path: Rscript encodes spaces in absolute
+  # --file arguments as ~+~ on this platform.
+  script_path <- sub("^--file=", "",
+    grep("^--file=", commandArgs(FALSE), value = TRUE)[[1]])
+  replaced <- c("--out=", "--n=", "--status=", "--replicate-id=", "--isolate-replicates=")
+  forwarded <- args[!vapply(args, function(a) any(startsWith(a, replaced)), logical(1))]
+  shards <- list()
+  runtime <- NULL
+  for (n in all_n) for (rep_id in seq_len(replicates)) {
+    child_out <- file.path(child_root, sprintf("n%d_rep%d", n, rep_id))
+    log <- paste0(child_out, ".log")
+    command <- c(script_path, forwarded, paste0("--n=", n),
+      paste0("--replicate-id=", rep_id), "--isolate-replicates=false",
+      "--status=pilot", paste0("--out=", child_out))
+    code <- system2(file.path(R.home("bin"), "Rscript"), shQuote(command),
+                    stdout = log, stderr = log)
+    cat(readLines(log, warn = FALSE), sep = "\n")
+    if (code != 0L) stop("Isolated replicate failed: ", child_out, "; see ", log)
+    manifest_path <- file.path(child_out, "manifest.json")
+    m <- jsonlite::fromJSON(manifest_path, simplifyVector = FALSE)
+    stopifnot(identical(m$source_files, as.list(RUN_SOURCE_SUMS)),
+      identical(m$r_gc_mem_grow, RUN_GC_MEM_GROW),
+      identical(m$replicate_id, as.character(rep_id)))
+    identity <- m[c("packages", "r_version", "node_version", "playwright_version", "browser_version", "hardware")]
+    if (is.null(runtime)) runtime <- identity else stopifnot(identical(runtime, identity))
+    for (entry in m$files) {
+      file <- file.path(child_out, entry$name)
+      stopifnot(unname(tools::md5sum(file)) == entry$md5,
+                file.info(file)$size == entry$bytes)
+    }
+    block_df <- readr::read_csv(file.path(child_out, "figures_raw.csv"), show_col_types = FALSE)
+    stopifnot(all(block_df$replicate == rep_id), all(block_df$n_points == n), all(block_df$ok))
+    all_results[[length(all_results) + 1L]] <- block_df
+    readr::write_csv(block_df, raw_path, append = header_written, col_names = !header_written)
+    header_written <- TRUE
+    shards[[length(shards) + 1L]] <- list(n_points = n, replicate = rep_id,
+      manifest_md5 = unname(tools::md5sum(manifest_path)), manifest = m)
+    jsonlite::write_json(shards, file.path(out_dir, "figures_shards.json"),
+                        auto_unbox = TRUE, pretty = TRUE)
+  }
+} else {
 for (n in all_n) {
   active <- names(backends)[vapply(backends, function(b) {
     n <= b$max_n && (!nzchar(figure_filter) || figure_filter %in% b$figures)
@@ -309,14 +507,23 @@ for (n in all_n) {
   # not absorb library load and JIT cost. A cold build measured 1,614 ms against
   # 120 ms warm, which is larger than most of the differences being compared.
   warmup_df <- make_points(1000L, 1L)
+  warmup_db <- open_block_db(warmup_df, active)
+  block_env$export_dir <- tempfile("warmup_")
+  dir.create(block_env$export_dir)
   for (method in active) {
     try(suppressWarnings(backends[[method]]$build(warmup_df)), silent = TRUE)
   }
+  unlink(block_env$export_dir, recursive = TRUE)
+  close_block_db(warmup_db)
   rm(warmup_df)
 
-  for (rep_id in seq_len(replicates)) {
+  for (rep_id in replicate_ids) {
     seed <- 2000L + rep_id + as.integer(n %% 1e6)
     df <- make_points(n, seed)
+    block_db <- open_block_db(df, active)
+    # One-minute load average at block start: evidence of external machine
+    # activity that a fresh process cannot exclude (REVIEW-04).
+    block_load <- load_avg_1m()
 
     # Rotate the order each replicate so no method permanently occupies the first
     # slot, where cache and allocator state differ from the rest (POINT-05).
@@ -328,6 +535,8 @@ for (n in all_n) {
       if (method %in% skip_methods) {
         block[[length(block) + 1L]] <- tibble::tibble(
           method = method, n_points = n, replicate = rep_id, method_order = method_idx,
+        load_avg_1m = block_load,
+          export_method = NA_character_,
           build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
           total_ms = NA_real_, total_phases = NA_character_,
           payload_bytes = NA_real_, payload_artifact = NA_character_,
@@ -341,6 +550,20 @@ for (n in all_n) {
       cat(sprintf("  n=%s  method=%-16s  rep=%d/%d",
                    scales::comma(n), method, rep_id, replicates))
 
+      # Each measurement exports into its own directory, created outside the
+      # timed phases; database-backed builders write their data files there.
+      export_dir <- file.path(tmp_dir, sprintf("bench_%s_%d_%d", gsub(" ", "_", method), n, rep_id))
+      unlink(export_dir, recursive = TRUE)
+      dir.create(export_dir, recursive = TRUE)
+      block_env$export_dir <- export_dir
+
+      # A measurement that straddles a system sleep is redone; the attempt is
+      # counted, never averaged in.
+      sleep_tolerance <- 5
+      slept_attempts <- 0L
+      build_failed <- FALSE
+      repeat {
+      clock_before <- clock_pair()
       # R-side build
       build_res <- tryCatch({
         setTimeLimit(cpu = timeout_sec, elapsed = timeout_sec, transient = TRUE)
@@ -357,6 +580,7 @@ for (n in all_n) {
 
       if (!is.na(build_res$err)) {
         cat(sprintf("  BUILD FAIL: %s\n", build_res$err))
+        unlink(export_dir, recursive = TRUE)
         fail_count[[method]] <- fail_count[[method]] + 1L
         if (fail_count[[method]] >= 2L) {
           skip_methods <- c(skip_methods, method)
@@ -364,13 +588,17 @@ for (n in all_n) {
         }
         block[[length(block) + 1L]] <- tibble::tibble(
           method = method, n_points = n, replicate = rep_id, method_order = method_idx,
+        load_avg_1m = block_load,
+          export_method = NA_character_,
           build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
           total_ms = NA_real_, total_phases = NA_character_,
           payload_bytes = NA_real_, payload_artifact = NA_character_,
           observed_rows = NA_real_, expected_rows = n,
+          sleep_seconds = NA_real_, slept_retries = NA_integer_,
           status = "failed", ok = FALSE, error = build_res$err
         )
-        next
+        build_failed <- TRUE
+        break
       }
 
       # Measure render
@@ -379,13 +607,27 @@ for (n in all_n) {
                           error = function(e) list(render_ms = NA_real_, success = FALSE,
                                                    payload_bytes = NA_real_, error = conditionMessage(e)))
       } else {
-        hp <- file.path(tmp_dir, sprintf("bench_%s_%d_%d.html", gsub(" ", "_", method), n, rep_id))
+        hp <- file.path(export_dir, "widget.html")
         meas <- tryCatch(measure_browser(build_res$widget, hp, n),
                           error = function(e) list(render_ms = NA_real_, success = FALSE,
                                                    payload_bytes = NA_real_, error = conditionMessage(e)))
       }
 
-      ok <- isTRUE(meas$success) && !is.na(meas$render_ms)
+      measurement_sleep <- sleep_gap(clock_before, clock_pair())
+      if (measurement_sleep > sleep_tolerance && slept_attempts < 3L) {
+        slept_attempts <- slept_attempts + 1L
+        cat(sprintf("  SLEPT %.0fs inside the measurement; retry %d\n", measurement_sleep, slept_attempts))
+        rm(build_res)
+        unlink(export_dir, recursive = TRUE)
+        dir.create(export_dir, recursive = TRUE)
+        invisible(gc())
+        next
+      }
+      break
+      }
+      if (build_failed) next
+
+      ok <- isTRUE(meas$success) && !is.na(meas$render_ms) && measurement_sleep <= sleep_tolerance
       # total_ms is the sum of the phases the backend actually has: ggplot2 rasterizes
       # in one step, the browser backends build, serialize and then render (POINT-03).
       phase_ms <- c(build = build_res$build_ms,
@@ -410,6 +652,8 @@ for (n in all_n) {
 
       block[[length(block) + 1L]] <- tibble::tibble(
         method = method, n_points = n, replicate = rep_id, method_order = method_idx,
+        load_avg_1m = block_load,
+        export_method = export_method_of(build_res$widget),
         build_ms = build_res$build_ms, save_ms = meas$save_ms %||% NA_real_,
         render_ms = meas$render_ms %||% NA_real_,
         total_ms = total, total_phases = total_phases,
@@ -417,10 +661,19 @@ for (n in all_n) {
         payload_artifact = meas$payload_artifact %||% NA_character_,
         observed_rows = as.numeric(meas$observed_rows %||% NA_real_),
         expected_rows = n,
-        status = if (ok) "ok" else "failed", ok = ok,
-        error = if (ok) NA_character_ else (meas$error %||% "render_failed")
+        sleep_seconds = round(measurement_sleep, 1), slept_retries = slept_attempts,
+        status = if (ok) "ok" else if (measurement_sleep > sleep_tolerance) "slept" else "failed", ok = ok,
+        error = if (ok) NA_character_ else if (measurement_sleep > sleep_tolerance)
+          sprintf("system slept %.0f s inside the measurement after %d retries", measurement_sleep, slept_attempts)
+          else (meas$error %||% "render_failed")
       )
+      # Release the preceding widget outside timing instead of retaining a large
+      # JSON object while constructing the next backend (5M heap-order effect).
+      rm(build_res, widget)
+      unlink(export_dir, recursive = TRUE)
+      invisible(gc())
     }
+    close_block_db(block_db)
   }
 
   block_df <- dplyr::bind_rows(block)
@@ -428,6 +681,7 @@ for (n in all_n) {
   readr::write_csv(block_df, raw_path, append = header_written, col_names = !header_written)
   if (!header_written) header_written <- TRUE
   cat(sprintf("  [saved n=%s]\n\n", scales::comma(n)))
+}
 }
 
 raw <- dplyr::bind_rows(all_results)
@@ -472,6 +726,12 @@ print(summary_df %>% select(method, n_points, n_planned, n_ok, n_failed, n_skipp
 write_run_manifest(
   out_dir, run_status, "benchmark_figures.R",
   extra = list(replicates = replicates, n_points = all_n,
+               backend_caps = paste0(names(backend_caps), ":", backend_caps),
+               process_isolation = if (isolate_replicates) "size-replicate" else "none",
+               data_source = "block DuckDB file through one read-only connection, every backend",
+               point_columns = "x,y", point_colour = "constant",
+               deck_view_state = "OrthographicView zoom 6 target 0,0,0",
+               replicate_id = replicate_id, r_pid = Sys.getpid(),
                figure = if (nzchar(figure_filter)) figure_filter else "all",
-               ggplot_dpi = ggplot_dpi)
+               ggplot_dpi = ggplot_dpi, html_selfcontained = html_selfcontained)
 )

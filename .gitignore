@@ -1,4 +1,5 @@
 # R artifacts
+__pycache__/
 .Rhistory
 .RData
 .Ruserdata
@@ -9,10 +10,19 @@ outputs/*
 benchmarks/**/outputs*/
 benchmarks/**/outputs_*/
 
+# Actual six-observation fixture required by test_isolated_points.py.
+!benchmarks/point_backends/outputs_isolation_smoke2_20260910/
+
+# Stray local files nothing reads: an empty lock scratch file and an early
+# offline smoke run (the preflight now deletes its own output).
+benchmarks/lib/browser_assets.lock.tmp
+benchmarks/geometry_geoarrow/offline_smoke/
+
 # renv local caches/libraries (do not commit)
 .renv_paths/
 renv/library/
 renv_staging_lib/
+.benchmark-library/
 
 # IDE
 .Rproj.user/
@@ -27,3 +37,4 @@ benchmarks/point_backends/debug_*.mjs
 benchmarks/point_backends/test_*.R
 node_modules
 node_modules/
+vendor/

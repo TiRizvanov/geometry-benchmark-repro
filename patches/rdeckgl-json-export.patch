@@ -1,0 +1,619 @@
+diff --git a/NEWS.md b/NEWS.md
+--- a/NEWS.md
++++ b/NEWS.md
+@@ -1,3 +1,46 @@
++# rDeckgl 0.1.0.9005
++
++* Preallocate hydrated rows for ordinary atomic columns while retaining named
++  assignment for nested, attributed and unusually named data.
++* Use primitive column extraction and validation during plain-row export;
++  validate scalar shapes, attributes and exact types before concatenation.
++  Preserve editable rows, mixed logical/numeric fallbacks and serializer options.
++
++# rDeckgl 0.1.0.9004
++
++* Avoid temporary one-row data frames for live Shiny JSON query responses with
++  ordinary atomic columns. Preserve the existing row values and wire JSON;
++  attributed, list, matrix and unusual data frames retain base R subsetting.
++* Reuse validated prototype types and row attributes during static export,
++  avoiding redundant per-cell type-set lookups and per-row attribute lists.
++  Preserve mixed-type, missing-value, JavaScript and editability guards.
++
++# rDeckgl 0.1.0.9003
++
++* Preserve JSON booleans in edited SQL rows mixing logical and numeric cells,
++  using the original serializer when scalar types differ within a column.
++
++# rDeckgl 0.1.0.9002
++
++* Encode plain SQL rows before htmlwidgets scans for JavaScript evaluations,
++  avoiding a named traversal of every data cell. Preserve custom serializers.
++* Avoid per-scalar data-frame method dispatch while constructing the same
++  editable row lists, including nested and attributed column values.
++
++# rDeckgl 0.1.0.9001
++
++* Serialize plain SQL-result rows through column vectors to avoid per-cell JSON
++  dispatch. The emitted JSON and editable R row lists are preserved; nested,
++  attributed and incompatible rows retain their existing serialization path.
++
++# rDeckgl 0.1.0.9000
++
++* Preserve all polygon rows across Arrow record batches in the binary
++  SolidPolygonLayer path. Ignore padded offsets and rebase sliced buffers;
++  this fixes truncated geometry and allocation failures without changing APIs.
++* Add browser-binding regression checks for single, multiple and sliced batches
++  (`node tests/js/polygon-batches.cjs`).
++
+ # rDeckgl 0.1.0
+ 
+ ## Initial Release
+diff --git a/R/deckgl.R b/R/deckgl.R
+--- a/R/deckgl.R
++++ b/R/deckgl.R
+@@ -306,9 +306,7 @@
+             } else {
+               # Legacy JSON format
+               dfres <- DBI::dbGetQuery(con, req$sql)
+-              payload <- lapply(seq_len(nrow(dfres)), function(i) {
+-                as.list(dfres[i, , drop = FALSE])
+-              })
++              payload <- .deckgl_data_frame_rows(dfres)
+               session$sendCustomMessage(
+                 paste0(uid, "_deckgl_response"),
+                 list(
+@@ -346,6 +344,7 @@
+     spec = spec_list,
+     widgetId = uid
+   )
++  attr(widget_data, "TOJSON_FUNC") <- .deckgl_to_json
+ 
+   htmlwidgets::createWidget(
+     name = "deckgl",
+@@ -353,6 +352,7 @@
+     width = width,
+     height = height,
+     package = "rDeckgl",
++    preRenderHook = .deckgl_pre_render,
+     sizingPolicy = htmlwidgets::sizingPolicy(browser.fill = TRUE)
+   )
+ }
+@@ -598,19 +598,8 @@
+           })
+ 
+           # Convert to row-oriented format, preserving list columns
+-          rows <- lapply(seq_len(nrow(df)), function(i) {
+-            row <- list()
+-            for (col_name in names(df)) {
+-              val <- df[[col_name]][i]
+-              # Preserve list-column structure (e.g., polygon coordinates)
+-              if (is.list(val) && length(val) == 1) {
+-                row[[col_name]] <- val[[1]]
+-              } else {
+-                row[[col_name]] <- val
+-              }
+-            }
+-            row
+-          })
++          rows <- .deckgl_hydrate_rows(df)
++          attr(rows, "rdeckgl_json_rows") <- TRUE
+           return(rows)
+         }
+       }
+diff --git a/R/json-export.R b/R/json-export.R
+--- /dev/null
++++ b/R/json-export.R
+@@ -0,0 +1,117 @@
++# Preserve the live-query contract: unlike hydration, list cells are not
++# unwrapped and factors are not converted. Only ordinary atomic frames bypass
++# data-frame row subsetting; methods, attributes and name repair use base R.
++.deckgl_data_frame_rows <- function(df) {
++  simple <- identical(class(df), "data.frame") && length(df) > 0L &&
++    setequal(names(attributes(df)), c("names", "row.names", "class")) &&
++    !anyDuplicated(names(df)) && !anyNA(names(df)) &&
++    all(nzchar(names(df))) &&
++    all(vapply(df, function(col) is.null(attributes(col)) &&
++      typeof(col) %in% c("logical", "integer", "double", "character"), logical(1)))
++  if (!simple) {
++    return(lapply(seq_len(nrow(df)), function(i) as.list(df[i, , drop = FALSE])))
++  }
++  columns <- as.list(df)
++  lapply(seq_len(nrow(df)), function(i) lapply(columns, `[`, i))
++}
++
++# Hydration unwraps list cells and removes NULL fields, unlike live-query rows.
++# Preallocate rows only when that distinction cannot matter. Keep the original
++# named-assignment behavior for all other shapes.
++# Extra frame attributes do not affect positional extraction of plain columns.
++.deckgl_hydrate_rows <- function(df) {
++  columns <- unclass(df)
++  fields <- names(columns)
++  if (identical(class(df), "data.frame") && length(fields) > 0L &&
++      !anyDuplicated(fields) && !anyNA(fields) && all(nzchar(fields)) &&
++      all(vapply(columns, function(col) is.null(attributes(col)) &&
++        typeof(col) %in% c("logical", "integer", "double", "character"), logical(1)))) {
++    template <- setNames(vector("list", length(fields)), fields)
++    indices <- seq_along(columns)
++    return(lapply(seq_len(nrow(df)), function(i) {
++      row <- template
++      for (j in indices) row[[j]] <- columns[[j]][i]
++      row
++    }))
++  }
++  lapply(seq_len(nrow(df)), function(i) {
++    row <- list()
++    for (col_name in fields) {
++      val <- columns[[col_name]][i]
++      if (is.list(val) && length(val) == 1) row[[col_name]] <- val[[1]] else row[[col_name]] <- val
++    }
++    row
++  })
++}
++
++# Extract using primitive callbacks, then validate before any coercion. In
++# particular, a logical edit in a numeric column must not become JSON 0/1.
++.deckgl_scalar_column <- function(rows, field, prototype) {
++  values <- lapply(rows, `[[`, field)
++  if (any(lengths(values) != 1L) ||
++      any(lengths(lapply(values, attributes)) != 0L) ||
++      any(vapply(values, typeof, character(1)) != typeof(prototype))) return(NULL)
++  unlist(values, recursive = FALSE, use.names = FALSE)
++}
++
++# htmlwidgets' supported serializer hook, with its default JSON options.
++# Only marked SQL-result row lists take the fast path. The R-facing lists stay
++# editable; columns are rebuilt from current rows, never a stale cached copy.
++.deckgl_to_json <- function(x, ..., strict_atomic = TRUE, .prepare_only = FALSE) {
++  defaults <- list(dataframe = "columns", null = "null", na = "null",
++    auto_unbox = TRUE, digits = getOption("shiny.json.digits", 16),
++    use_signif = TRUE, force = TRUE, POSIXt = "ISO8601", UTC = TRUE,
++    rownames = FALSE, keep_vec_names = TRUE, json_verbatim = TRUE)
++  overrides <- list(...)
++  args <- c(defaults[setdiff(names(defaults), names(overrides))], overrides)
++  encode <- function(value, options = args) {
++    if (strict_atomic) value <- I(value)
++    do.call(jsonlite::toJSON, c(list(x = value), options))
++  }
++  plain_scalar <- function(value) {
++    length(value) == 1L && is.null(attributes(value)) &&
++      typeof(value) %in% c("double", "integer", "logical", "character")
++  }
++  compact <- function(node) {
++    if (isTRUE(attr(node, "rdeckgl_json_rows", exact = TRUE))) {
++      if (!length(node) || !is.null(names(node)) ||
++          !isTRUE(args$auto_unbox) || !isTRUE(args$json_verbatim)) return(node)
++      prototype <- node[[1]]
++      fields <- names(prototype)
++      if (!is.list(prototype) || !length(fields) || anyNA(fields) ||
++          any(!nzchar(fields)) || anyDuplicated(fields) ||
++          !all(vapply(prototype, plain_scalar, logical(1)))) return(node)
++      row_attributes <- list(names = fields)
++      if (!all(vapply(node, function(row) is.list(row) &&
++          identical(attributes(row), row_attributes), logical(1)))) return(node)
++      columns <- tryCatch(lapply(fields, function(field) {
++        column <- .deckgl_scalar_column(node, field, prototype[[field]])
++        if (is.null(column)) stop("incompatible JSON row scalar")
++        column
++      }), error = function(e) NULL)
++      # Nested/attributed/heterogeneous values keep the original serializer.
++      if (is.null(columns)) return(node)
++      names(columns) <- fields
++      frame <- as.data.frame(columns, optional = TRUE, stringsAsFactors = FALSE)
++      row_args <- args
++      row_args$dataframe <- "rows"
++      row_args$rownames <- FALSE
++      return(encode(frame, row_args))
++    }
++    if (is.list(node) && !is.object(node)) node[] <- lapply(node, compact)
++    node
++  }
++  prepared <- compact(x)
++  if (.prepare_only) prepared else encode(prepared)
++}
++
++# Compact before createPayload/JSEvals constructs names for every row and cell.
++# Keep the original widget editable, and leave user-supplied serializers alone.
++.deckgl_pre_render <- function(widget) {
++  if (!identical(attr(widget$x, "TOJSON_FUNC"), .deckgl_to_json)) return(widget)
++  args <- attr(widget$x, "TOJSON_ARGS", exact = TRUE)
++  if (is.null(args)) args <- getOption("htmlwidgets.TOJSON_ARGS")
++  widget$x <- do.call(.deckgl_to_json,
++    c(list(x = widget$x, .prepare_only = TRUE), args))
++  widget
++}
+diff --git a/tests/js/polygon-batches.cjs b/tests/js/polygon-batches.cjs
+--- /dev/null
++++ b/tests/js/polygon-batches.cjs
+@@ -0,0 +1,36 @@
++// Regression for Arrow IPC streams containing multiple record batches.
++// Uses the shipped Arrow runtime and the actual private binding function.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const root = path.resolve(__dirname, '../..');
++const {arrow: a} = require(path.join(root, 'inst/htmlwidgets/lib/deckgl/deckgl-bundle.js'));
++const binding = fs.readFileSync(path.join(root, 'inst/htmlwidgets/deckgl.js'), 'utf8');
++const start = binding.indexOf('  function arrowPolygonToBinary(');
++const end = binding.indexOf('\n  // Process layers:', start);
++assert(start >= 0 && end > start);
++const convert = vm.runInNewContext('('+binding.slice(start,end).trim()+')', {
++  performance, console: {log(){}, warn(){}, error(){}}, Uint32Array, Float32Array, Float64Array
++});
++const type = new a.List(new a.Field('rings', new a.List(new a.Field('points',
++  new a.Struct([new a.Field('x',new a.Float64()),new a.Field('y',new a.Float64())])))));
++const batch = (start, n) => a.tableFromArrays({geometry:a.vectorFromArray(
++  Array.from({length:n},(_,j)=>[[{x:start+j,y:0},{x:start+j+1,y:0},{x:start+j,y:1},{x:start+j,y:0}]]), type)});
++const first = batch(0,2048), second = batch(2048,2048), last = batch(4096,904);
++for (const [name, table, offset] of [
++  ['single batch',first,0], ['multiple batches',first.concat(second,last),0],
++  ['sliced batches',first.concat(second,last).slice(1000,4500),1000]
++]) {
++  const result=convert(table,'geometry');
++  assert(result, name+': conversion failed');
++  assert.equal(result.length,table.numRows,name+': rows');
++  assert.equal(result.startIndices.length,table.numRows+1,name+': offsets');
++  assert.equal(result.positions.length,table.numRows*4*2,name+': positions');
++  for(let i=0;i<table.numRows;i++) {
++    assert.equal(result.startIndices[i],i*4,name+': vertex offset');
++    assert.equal(result.positions[i*8],offset+i,name+': row coordinate');
++  }
++  assert.equal(result.startIndices[table.numRows],result.positions.length/2);
++  console.log('PASS '+name+' ('+table.numRows+' polygons)');
++}
+diff --git a/tests/testthat/test-json-export.R b/tests/testthat/test-json-export.R
+--- /dev/null
++++ b/tests/testthat/test-json-export.R
+@@ -0,0 +1,162 @@
++make_json_test_widget <- function() {
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  DBI::dbWriteTable(con, "points", data.frame(
++    x = c(1.234567890123456, NA_real_, Inf, -Inf), y = c(2, 3, 4, 5),
++    label = c("quote\"", "<script>\\text", NA_character_, ""),
++    active = c(TRUE, FALSE, NA, TRUE)))
++  deckgl(list(layers = list(list(`@@type` = "ScatterplotLayer",
++    data = list(type = "duckdb", query = "SELECT * FROM points"),
++    getPosition = "@@=[x,y,0]"))), con = con)
++}
++
++serialize_test_widget <- function(widget) {
++  getFromNamespace("toJSON", "htmlwidgets")(
++    getFromNamespace("createPayload", "htmlwidgets")(widget))
++}
++
++expect_legacy_json <- function(widget) {
++  legacy <- widget
++  attr(legacy$x, "TOJSON_FUNC") <- NULL
++  expect_identical(serialize_test_widget(widget), serialize_test_widget(legacy))
++}
++
++test_that("query rows use columnar serialization without changing JSON", {
++  w <- make_json_test_widget()
++  expect_true(is.function(attr(w$x, "TOJSON_FUNC")))
++  expect_legacy_json(w)
++  expect_true(is.list(w$x$spec$layers[[1]]$data[[1]]))
++  for (options in list(list(digits = 4), list(auto_unbox = FALSE),
++                       list(rownames = TRUE), list(na = "string"))) {
++    attr(w$x, "TOJSON_ARGS") <- options
++    expect_legacy_json(w)
++  }
++})
++
++test_that("edited, nested and attributed rows preserve legacy behavior", {
++  for (value in list(list(c(1, 2), c(3, 4)), as.Date("2026-01-01"),
++                     htmlwidgets::JS("function() {return 1;}"),
++                     c(1,2), structure(1, names = "named"), NULL)) {
++    w <- make_json_test_widget()
++    w$x$spec$layers[[1]]$data[[2]]$x <- value
++    expect_legacy_json(w)
++  }
++  w <- make_json_test_widget()
++  w$x$spec$layers[[1]]$data[[1]]$x <- 99
++  expect_legacy_json(w)
++  expect_match(as.character(serialize_test_widget(w)), '"x":99', fixed=TRUE)
++})
++
++test_that("mixed logical and numeric edits preserve JSON scalar types", {
++  for (number in list(1.5, 2L)) {
++    for (values in list(list(number, TRUE, FALSE), list(TRUE, FALSE, number))) {
++      w <- make_json_test_widget()
++      for (i in seq_along(values)) {
++        w$x$spec$layers[[1]]$data[[i]]$x <- values[[i]]
++      }
++      w$x$spec$layers[[1]]$data[[4]]$x <- number
++      before <- w$x$spec$layers[[1]]$data
++      expect_legacy_json(w)
++      prepared <- w$preRenderHook(w)
++      expect_identical(prepared$x$spec$layers[[1]]$data, before)
++      expect_identical(w$x$spec$layers[[1]]$data, before)
++      expect_identical(serialize_test_widget(prepared), serialize_test_widget(w))
++      expect_legacy_json(prepared)
++      for (widget in list(w, prepared)) {
++        decoded <- jsonlite::fromJSON(as.character(serialize_test_widget(widget)),
++          simplifyVector = FALSE)$x$spec$layers[[1]]$data
++        for (i in seq_along(values)) {
++          expect_identical(decoded[[i]]$x, values[[i]])
++        }
++      }
++      # An export must not cache the old cells or make the R-facing rows opaque.
++      w$x$spec$layers[[1]]$data[[2]]$x <- !values[[2]]
++      prepared_again <- w$preRenderHook(w)
++      expect_legacy_json(prepared_again)
++      decoded <- jsonlite::fromJSON(as.character(serialize_test_widget(prepared_again)),
++        simplifyVector = FALSE)$x$spec$layers[[1]]$data
++      expect_identical(decoded[[2]]$x, !values[[2]])
++      expect_identical(prepared$x$spec$layers[[1]]$data, before)
++    }
++  }
++})
++
++test_that("plain rows are compacted before htmlwidgets scans JS evaluations", {
++  w <- make_json_test_widget()
++  expect_true(is.function(w$preRenderHook))
++  prepared <- w$preRenderHook(w)
++  expect_s3_class(prepared$x$spec$layers[[1]]$data, "json")
++  expect_true(is.list(w$x$spec$layers[[1]]$data))
++  expect_identical(serialize_test_widget(prepared), serialize_test_widget(w))
++  for (options in list(list(digits = 4), list(auto_unbox = FALSE),
++                       list(rownames = TRUE), list(na = "string"))) {
++    attr(w$x, "TOJSON_ARGS") <- options
++    expect_identical(serialize_test_widget(w$preRenderHook(w)), serialize_test_widget(w))
++  }
++  w <- make_json_test_widget()
++  w$x$spec$layers[[1]]$data[[2]]$x <- htmlwidgets::JS("function() {return 1;}")
++  expect_identical(serialize_test_widget(w$preRenderHook(w)), serialize_test_widget(w))
++  attr(w$x, "TOJSON_FUNC") <- function(x, ...) jsonlite::toJSON(x, ...)
++  expect_identical(w$preRenderHook(w), w)
++})
++
++test_that("hydration avoids data-frame method dispatch for every scalar", {
++  check_hydration <- function() {
++    counter <- new.env(parent = emptyenv()); counter$n <- 0L
++    old <- options(rDeckgl.test.subsets = counter)
++    on.exit(options(old), add = TRUE)
++    trace("[[.data.frame", where = baseenv(), print = FALSE, tracer = quote({
++      if (identical(names(x), c("x", "y")) && nrow(x) == 50L) {
++        counter <- getOption("rDeckgl.test.subsets")
++        counter$n <- counter$n + 1L
++      }
++    }))
++    on.exit(untrace("[[.data.frame", where = baseenv()), add = TRUE)
++    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
++    spec <- list(data = list(type = "duckdb", query =
++      "SELECT i::DOUBLE AS x, (i*2)::DOUBLE AS y FROM range(50) t(i)"))
++    result <- hydrate_deckgl_spec(spec, con)
++    expect_equal(result$data[[50]], list(x = 49, y = 98))
++    expect_lte(counter$n, 2L)
++  }
++  check_hydration()
++})
++
++test_that("serializer checks supported scalar types once per prototype field", {
++  rows <- lapply(seq_len(50), function(i) list(x = i, flag = TRUE))
++  attr(rows, "rdeckgl_json_rows") <- TRUE
++  counter <- new.env(parent = emptyenv()); counter$n <- 0L
++  old <- options(rDeckgl.test.scalar.types = counter)
++  on.exit(options(old), add = TRUE)
++  trace("%in%", where = baseenv(), print = FALSE, tracer = quote({
++    if (identical(table, c("double", "integer", "logical", "character"))) {
++      counter <- getOption("rDeckgl.test.scalar.types")
++      counter$n <- counter$n + 1L
++    }
++  }))
++  on.exit(untrace("%in%", where = baseenv()), add = TRUE)
++  result <- .deckgl_to_json(rows, .prepare_only = TRUE)
++  expect_s3_class(result, "json")
++  expect_lte(counter$n, 2L)
++  expect_identical(jsonlite::fromJSON(result)$x, seq_len(50))
++})
++
++test_that("serializer scalar shortcut keeps attributed and structural fallbacks", {
++  for (value in list(factor("a"), as.POSIXct("2020-01-01", tz = "UTC"),
++      as.POSIXlt("2020-01-01", tz = "UTC"), matrix(1:4, 2), I(1),
++      structure(1, unit = "custom"), list(TRUE, 1.5))) {
++    w <- make_json_test_widget()
++    w$x$spec$layers[[1]]$data[[2]]$x <- value
++    expect_legacy_json(w)
++    expect_identical(serialize_test_widget(w$preRenderHook(w)), serialize_test_widget(w))
++  }
++  for (rows in list(list(), list(list(), list()),
++      list(setNames(list(1, TRUE), c("x", "x"))),
++      list(structure(list(x = 1), custom = "row")))) {
++    attr(rows, "rdeckgl_json_rows") <- TRUE
++    w <- make_json_test_widget(); w$x$spec$layers[[1]]$data <- rows
++    expect_legacy_json(w)
++    expect_identical(serialize_test_widget(w$preRenderHook(w)), serialize_test_widget(w))
++  }
++})
+diff --git a/tests/testthat/test-live-json-rows.R b/tests/testthat/test-live-json-rows.R
+--- /dev/null
++++ b/tests/testthat/test-live-json-rows.R
+@@ -0,0 +1,84 @@
++legacy_live_rows <- function(df) {
++  lapply(seq_len(nrow(df)), function(i) as.list(df[i, , drop = FALSE]))
++}
++
++test_that("live JSON conversion exposes reusable exact row conversion", {
++  expect_true(exists(".deckgl_data_frame_rows", mode = "function"))
++  if (exists(".deckgl_data_frame_rows", mode = "function")) {
++    df <- data.frame(x = c(1, NA, Inf), flag = c(TRUE, FALSE, NA),
++      text = c("quote\"", "<script>", ""), row.names = c("a", "b", "c"))
++    expect_identical(.deckgl_data_frame_rows(df), legacy_live_rows(df))
++  }
++})
++
++test_that("live Shiny JSON responses avoid per-row data-frame subsets", {
++  session <- shiny::MockShinySession$new()
++  on.exit(session$close(), add = TRUE)
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++  on.exit(if (DBI::dbIsValid(con)) DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
++  messages <- list()
++  session$sendCustomMessage <- function(type, message) {
++    messages[[length(messages) + 1L]] <<- list(type = type, message = message)
++  }
++  w <- shiny::withReactiveDomain(session, deckgl(list(layers = list()), con = con))
++  session$flushReact()
++  counter <- new.env(parent = emptyenv()); counter$n <- 0L
++  old <- options(rDeckgl.test.live.subsets = counter)
++  on.exit(options(old), add = TRUE)
++  trace("[.data.frame", where = baseenv(), print = FALSE, tracer = quote({
++    if (identical(names(x), c("x", "flag")) && nrow(x) == 50L) {
++      counter <- getOption("rDeckgl.test.live.subsets")
++      counter$n <- counter$n + 1L
++    }
++  }))
++  on.exit(untrace("[.data.frame", where = baseenv()), add = TRUE)
++  query <- "SELECT i::DOUBLE AS x, (i%2=0) AS flag FROM range(50) t(i)"
++  do.call(session$setInputs, setNames(list(list(type = "json", sql = query,
++    request = "live-test")), paste0(w$x$widgetId, "_deckgl_query")))
++  expect_length(messages, 1L)
++  expect_identical(messages[[1]]$message$request, "live-test")
++  expect_identical(messages[[1]]$message$dataFormat, "json")
++  expect_lte(counter$n, 2L)
++  # Compare the full unmarked payload, including types and its wire JSON.
++  expected <- legacy_live_rows(DBI::dbGetQuery(con, query))
++  expect_identical(messages[[1]]$message$data, expected)
++  encode <- getFromNamespace("toJSON", "shiny")
++  expect_identical(encode(messages[[1]]$message$data), encode(expected))
++})
++
++test_that("row conversion preserves base subsetting across unusual columns", {
++  plain <- data.frame(number = c(1, NA, -Inf), integer = 1:3,
++    flag = c(TRUE, FALSE, NA), text = c("a", "quote\"", NA),
++    row.names = c("one", "two", "three"))
++  cases <- list(plain, plain[FALSE, ], plain[, FALSE, drop = FALSE])
++  additions <- list(factor(c("a", NA, "b")), as.Date(c("2020-01-01", NA, "2022-01-01")),
++    as.POSIXct(c("2020-01-01", NA, "2022-01-01"), tz = "America/New_York"),
++    as.POSIXlt(as.POSIXct(c("2020-01-01", NA, "2022-01-01"), tz = "UTC")),
++    list(1, list(a = 2), NULL), matrix(1:6, 3, dimnames = list(c("x", "y", "z"), c("a", "b"))),
++    I(1:3), I(matrix(1:6, 3)), structure(1:3, unit = "custom"),
++    structure(1:3, names = c("a", "b", "c")), list(TRUE, 1L, 1.5))
++  for (column in additions) {
++    df <- plain; df$extra <- column
++    cases[[length(cases) + 1L]] <- df
++  }
++  duplicate <- plain; names(duplicate) <- c("same", "same", "flag", "text")
++  cases <- c(cases, list(duplicate, structure(plain, custom = "frame attribute")))
++  for (df in cases) {
++    before <- df
++    expected <- legacy_live_rows(df)
++    actual <- .deckgl_data_frame_rows(df)
++    expect_identical(actual, expected)
++    expect_identical(df, before)
++    encode <- getFromNamespace("toJSON", "shiny")
++    expect_identical(encode(actual), encode(expected))
++  }
++  set.seed(192)
++  for (iteration in seq_len(30L)) {
++    n <- sample(0:20, 1)
++    df <- data.frame(a = sample(c(NA_real_, Inf, -Inf, -1, 0, 2.5), n, TRUE),
++      b = sample(c(TRUE, FALSE, NA), n, TRUE),
++      c = sample(c(NA_character_, "", "é", "\\\""), n, TRUE))
++    if (n) rownames(df) <- paste0("row", seq_len(n))
++    expect_identical(.deckgl_data_frame_rows(df), legacy_live_rows(df))
++  }
++})
+diff --git a/tests/testthat/test-compact-columns.R b/tests/testthat/test-compact-columns.R
+--- /dev/null
++++ b/tests/testthat/test-compact-columns.R
+@@ -0,0 +1,48 @@
++test_that("bulk scalar extraction preserves exact types and values", {
++  expect_true(exists(".deckgl_scalar_column", mode = "function"))
++  if (!exists(".deckgl_scalar_column", mode = "function")) return(invisible(NULL))
++  for (values in list(c(1L, NA_integer_, -2L), c(1.234567890123456, NA, Inf, -Inf, NaN),
++                      c(TRUE, FALSE, NA), c("quote\"", "<script>\\text", NA, ""))) {
++    rows <- lapply(values, function(value) list(x = value))
++    expect_identical(.deckgl_scalar_column(rows, "x", values[[1]]), values)
++    expect_identical(rows, lapply(values, function(value) list(x = value)))
++  }
++})
++
++test_that("serializer performs bulk extraction once per field", {
++  local <- new.env(parent = environment(.deckgl_to_json))
++  calls <- 0L
++  local$.deckgl_scalar_column <- function(...) {
++    calls <<- calls + 1L
++    .deckgl_scalar_column(...)
++  }
++  encode <- .deckgl_to_json
++  environment(encode) <- local
++  rows <- lapply(1:50, function(i) list(x = i, active = TRUE))
++  attr(rows, "rdeckgl_json_rows") <- TRUE
++  expect_identical(encode(rows), jsonlite::toJSON(rows, auto_unbox = TRUE))
++  expect_identical(calls, 2L)
++})
++
++test_that("bulk extraction rejects edited scalar shapes and types", {
++  for (bad in list(TRUE, 2L, NULL, numeric(), c(1, 2), list(1),
++                   structure(1, names = "x"), I(1), as.Date("2020-01-01"),
++                   structure(1, unit = "custom"), htmlwidgets::JS("x"))) {
++    expect_null(.deckgl_scalar_column(list(list(x = 1.5), list(x = bad)), "x", 1.5))
++  }
++})
++
++test_that("incompatible first field stops compaction before remaining fields", {
++  local <- new.env(parent = environment(.deckgl_to_json))
++  fields <- character()
++  local$.deckgl_scalar_column <- function(rows, field, prototype) {
++    fields <<- c(fields, field)
++    .deckgl_scalar_column(rows, field, prototype)
++  }
++  encode <- .deckgl_to_json
++  environment(encode) <- local
++  rows <- list(list(x = 1.5, y = 2), list(x = TRUE, y = 3))
++  attr(rows, "rdeckgl_json_rows") <- TRUE
++  expect_identical(encode(rows, .prepare_only = TRUE), rows)
++  expect_identical(fields, "x")
++})
+diff --git a/tests/testthat/test-hydration-rows.R b/tests/testthat/test-hydration-rows.R
+--- /dev/null
++++ b/tests/testthat/test-hydration-rows.R
+@@ -0,0 +1,46 @@
++legacy_hydration_rows <- function(df) {
++  columns <- unclass(df)
++  lapply(seq_len(nrow(df)), function(i) {
++    row <- list()
++    for (col_name in names(columns)) {
++      val <- columns[[col_name]][i]
++      if (is.list(val) && length(val) == 1) row[[col_name]] <- val[[1]] else row[[col_name]] <- val
++    }
++    row
++  })
++}
++
++test_that("hydration exposes exact bulk row construction", {
++  expect_true(exists(".deckgl_hydrate_rows", mode = "function"))
++  if (!exists(".deckgl_hydrate_rows", mode = "function")) return(invisible(NULL))
++  frames <- list(data.frame(x = c(1, NA, Inf), flag = c(TRUE, FALSE, NA),
++                            label = c("quote\"", NA, "")),
++                 data.frame(x = numeric()), data.frame(row.names = 1:2),
++                 data.frame(x = 1:2, x = 3:4, check.names = FALSE),
++                 data.frame(x = 1:2, nested = I(list(NULL, c(2, 3)))),
++                 data.frame(x = as.Date(c("2020-01-01", NA))),
++                 data.frame(x = factor(c("a", "b"))))
++  for (df in frames) {
++    before <- df
++    expect_identical(.deckgl_hydrate_rows(df), legacy_hydration_rows(df))
++    expect_identical(df, before)
++  }
++})
++
++test_that("SQL hydration uses bulk row construction once per result", {
++  local <- new.env(parent = environment(hydrate_deckgl_spec))
++  calls <- 0L
++  local$.deckgl_hydrate_rows <- function(...) {
++    calls <<- calls + 1L
++    .deckgl_hydrate_rows(...)
++  }
++  hydrate <- hydrate_deckgl_spec
++  environment(hydrate) <- local
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  result <- hydrate(list(data = list(type = "duckdb", query =
++    "SELECT i::DOUBLE AS x, (i*2)::DOUBLE AS y FROM range(50) t(i)")), con)
++  expect_identical(result$data[[50]], list(x = 49, y = 98))
++  expect_true(attr(result$data, "rdeckgl_json_rows"))
++  expect_identical(calls, 1L)
++})

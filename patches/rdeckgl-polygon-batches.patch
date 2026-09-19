@@ -1,0 +1,60 @@
+diff --git a/inst/htmlwidgets/deckgl.js b/inst/htmlwidgets/deckgl.js
+index 652df0a..eb28a9c 100644
+--- a/inst/htmlwidgets/deckgl.js
++++ b/inst/htmlwidgets/deckgl.js
+@@ -733,13 +733,38 @@ async function renderDeckGlView(el, payload) {
+         return null;
+       }
+ 
+-      // Use first chunk (dataset is single chunk)
++      // IPC streams can contain multiple record batches. Convert each batch
++      // through the same fast path, then rebase its feature/vertex offsets.
++      if (geomCol.data.length > 1) {
++        let rowOffset = 0;
++        const parts = geomCol.data.map(chunk => {
++          const part = arrowPolygonToBinary(table.slice(rowOffset, rowOffset + chunk.length), geomColumnName);
++          rowOffset += chunk.length;
++          if (!part) throw new Error('Invalid polygon record batch');
++          return part;
++        });
++        const positions = new Float32Array(parts.reduce((n, p) => n + p.positions.length, 0));
++        const startIndices = new Uint32Array(table.numRows + 1);
++        let featureOffset = 0, vertexOffset = 0;
++        for (const part of parts) {
++          positions.set(part.positions, vertexOffset * 2);
++          for (let i = 0; i < part.length; i++) {
++            startIndices[featureOffset + i] = vertexOffset + part.startIndices[i];
++          }
++          featureOffset += part.length;
++          vertexOffset += part.positions.length / 2;
++        }
++        startIndices[featureOffset] = vertexOffset;
++        return {length: table.numRows, startIndices, positions};
++      }
++
+       const chunk = geomCol.data[0];
+       if (!chunk || !chunk.valueOffsets) {
+         console.warn('[deckgl] Geometry column has no valueOffsets');
+         return null;
+       }
+-      const polyOffsets = chunk.valueOffsets;
++      // Arrow buffers may be padded, and sliced vectors retain child buffers.
++      const polyOffsets = chunk.valueOffsets.subarray(0, chunk.length + 1);
+ 
+       const rings = geomCol.getChildAt(0);
+       if (!rings || !rings.data || rings.data.length === 0) {
+@@ -795,9 +820,13 @@ async function renderDeckGlView(el, payload) {
+         return null;
+       }
+ 
++      const vertexStart = ringOffsets[polyOffsets[0]];
++      const vertexEnd = ringOffsets[polyOffsets[chunk.length]];
++      coordX = coordX.subarray(vertexStart, vertexEnd);
++      coordY = coordY.subarray(vertexStart, vertexEnd);
+       const startIndices = new Uint32Array(polyOffsets.length);
+       for (let i = 0; i < polyOffsets.length; i++) {
+-        startIndices[i] = ringOffsets[polyOffsets[i]];
++        startIndices[i] = ringOffsets[polyOffsets[i]] - vertexStart;
+       }
+ 
+       const positions = new Float32Array(coordX.length * 2);

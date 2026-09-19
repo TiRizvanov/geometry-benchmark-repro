@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import { installBrowserAssets } from '../lib/browser_assets.mjs';
+import fsSync from 'node:fs';
 import http from "node:http";
 import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
+import {installDeckProbe, waitForDeck} from "../lib/deck_render_probe.mjs";
 
 function parseArgs(argv) {
   const out = {
@@ -138,13 +141,32 @@ async function main() {
       server = served.server;
     }
 
-    browser = await chromium.launch({ headless: true });
+    // BENCHMARK_OFFLINE=1 points the browser at a dead proxy, so any attempt to
+    // reach the network fails exactly as it would on a machine with no
+    // connection. Used to prove the measurement needs nothing but local files.
+    browser = await chromium.launch({
+      headless: true,
+      args: process.env.BENCHMARK_OFFLINE === '1'
+        ? ['--proxy-server=127.0.0.1:9', '--proxy-bypass-list=127.0.0.1:0']
+        : []
+    });
     const page = await browser.newPage({
       viewport: {
         width: Math.max(200, Number(args.width) || 1280),
         height: Math.max(200, Number(args.height) || 800)
       }
     });
+    const assetRouting = await installBrowserAssets(page);
+    const blockedExternal = () => (assetRouting.missing || []).map(u => 'unpinned external request blocked: ' + u);
+    if (process.env.BENCHMARK_RECORD_REQUESTS) {
+      const sink = process.env.BENCHMARK_RECORD_REQUESTS;
+      page.on('request', r => {
+        const u = r.url();
+        if (!/^https?:\/\/(127\.0\.0\.1|localhost)/.test(u) && /^https?:/.test(u)) {
+          try { fsSync.appendFileSync(sink, u + '\n'); } catch (e) {}
+        }
+      });
+    }
     page.on("pageerror", (err) => {
       pageErrors.push(String(err));
     });
@@ -154,28 +176,7 @@ async function main() {
       }
     });
 
-    await page.addInitScript(() => {
-      window.__dbviz_ff = {
-        firstFrameMs: null,
-        detection: null
-      };
-      const seen = { value: false };
-      const mark = (mode) => {
-        if (!seen.value) {
-          seen.value = true;
-          window.__dbviz_ff.firstFrameMs = performance.now();
-          window.__dbviz_ff.detection = mode;
-        }
-      };
-      const loop = () => {
-        const canvas = document.querySelector("canvas");
-        if (canvas && canvas.width > 0 && canvas.height > 0) {
-          mark("canvas-present");
-        }
-        requestAnimationFrame(loop);
-      };
-      requestAnimationFrame(loop);
-    });
+    await page.addInitScript(installDeckProbe);
 
     const timeout = Math.max(1000, Number(args.timeoutMs) || 30000);
     await page.goto(url, {
@@ -183,54 +184,22 @@ async function main() {
       timeout
     });
 
-    const framePromise = page.waitForFunction(
-      () => window.__dbviz_ff && Number.isFinite(window.__dbviz_ff.firstFrameMs),
-      undefined,
-      { timeout }
-    );
-
-    let fatalTimer = null;
-    const fatalConsolePromise = new Promise((_, reject) => {
-      fatalTimer = setInterval(() => {
-        const fatal = consoleErrors.find((msg) =>
-          /\[deckgl\]\s*❌|Failed to parse|Uncaught|TypeError|ReferenceError|SyntaxError/i.test(msg)
-        );
-        if (fatal) {
-          clearInterval(fatalTimer);
-          reject(new Error(`Render console error: ${fatal}`));
-        }
-      }, 50);
-    });
-
-    try {
-      await Promise.race([framePromise, fatalConsolePromise]);
-    } finally {
-      if (fatalTimer) {
-        clearInterval(fatalTimer);
-      }
-    }
-
-    // Stabilize by waiting two more RAF ticks after first detection.
-    await page.evaluate(async () => {
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      if (window.__dbviz_ff && window.__dbviz_ff.detection === "canvas-present") {
-        window.__dbviz_ff.detection = "canvas-first-raf";
-      }
-    });
-
-    const payload = await page.evaluate(() => ({
-      first_frame_ms: window.__dbviz_ff?.firstFrameMs ?? null,
-      detection: window.__dbviz_ff?.detection ?? null,
-      nav_ms: performance.now()
-    }));
-
-    const ok = Number.isFinite(payload.first_frame_ms);
+    const expectedIndex = process.argv.indexOf('--expected-rows');
+    const expectedRows = expectedIndex >= 0 ? Number(process.argv[expectedIndex + 1]) : NaN;
+    if (!Number.isInteger(expectedRows) || expectedRows < 1) throw new Error('--expected-rows must be a positive integer');
+    const payload = await waitForDeck(page, expectedRows, timeout);
+    const fatalErrors = consoleErrors.filter(message => !/favicon|status of 404/.test(message));
+    fatalErrors.push(...blockedExternal());
+    const ok = payload.success && pageErrors.length === 0 && fatalErrors.length === 0;
     console.log(JSON.stringify({
       ok,
-      first_frame_ms: ok ? Number(payload.first_frame_ms) : null,
-      detection: payload.detection ?? null,
+      first_frame_ms: ok ? payload.render_ms : null,
+      detection: 'deckgl_semantic_frame',
+      observed_rows: payload.rows ?? null,
+      expected_rows: expectedRows,
+      opaque_pixels: payload.opaque_pixels ?? null,
       load_mode: loadMode,
-      nav_ms: Number.isFinite(payload.nav_ms) ? Number(payload.nav_ms) : null,
+      nav_ms: payload.render_ms,
       page_errors: pageErrors.slice(0, 5),
       console_errors: consoleErrors.slice(0, 10),
       error: ok ? null : "No first frame detected"

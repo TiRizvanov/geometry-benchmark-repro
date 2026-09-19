@@ -26,14 +26,25 @@
  */
 
 import { chromium } from "playwright";
-import { resolve } from "path";
+import { installBrowserAssets } from '../lib/browser_assets.mjs';
+import fsSync from 'node:fs';
+import { resolve, dirname, basename, extname, sep } from "path";
+import { createServer } from "http";
+import { readFile, realpath } from "fs/promises";
+import {installDeckProbe, waitForDeck} from "../lib/deck_render_probe.mjs";
 
-const htmlPath = process.argv[2];
-const maxWaitMs = parseInt(process.argv[3] || "120000", 10);
-const expectedRows = Number(process.argv[4] || 0);
+const positional = process.argv.slice(2).filter(a => !a.startsWith("--"));
+const flags = new Set(process.argv.slice(2).filter(a => a.startsWith("--")));
+const htmlPath = positional[0];
+const maxWaitMs = parseInt(positional[1] || "120000", 10);
+const expectedRows = Number(positional[2] || 0);
+// --serve loads the page over a local HTTP server rooted at the HTML's
+// directory, the same origin model as RStudio's Viewer and Shiny. Relative
+// Arrow/Parquet data files cannot be fetched from a file:// page.
+const serve = flags.has("--serve");
 
 if (!htmlPath) {
-  console.error("Usage: node measure_render_v2.mjs <html_file> [max_wait_ms] [expected_rows]");
+  console.error("Usage: node measure_render_v2.mjs <html_file> [max_wait_ms] [expected_rows] [--serve]");
   process.exit(1);
 }
 
@@ -41,17 +52,67 @@ const absPath = resolve(htmlPath);
 const STABLE_FRAMES = 2;
 const MIN_OPAQUE = 5;
 
+async function serveDirectory(root) {
+  const base = await realpath(root);
+  const mime = {'.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.wasm':'application/wasm',
+    '.json':'application/json', '.arrows':'application/vnd.apache.arrow.stream', '.parquet':'application/octet-stream'};
+  const server = createServer(async (req, res) => {
+    try {
+      const file = await realpath(resolve(base, '.' + decodeURIComponent(new URL(req.url, 'http://localhost').pathname)));
+      if (!file.startsWith(base + sep)) { res.writeHead(403); res.end(); return; }
+      const bytes = await readFile(file);
+      res.setHeader('Content-Type', mime[extname(file)] || 'application/octet-stream');
+      res.end(bytes);
+    } catch { res.writeHead(404); res.end(); }
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  return server;
+}
+
 async function measureRender() {
-  const browser = await chromium.launch({ headless: true });
+  const server = serve ? await serveDirectory(dirname(absPath)) : null;
+  const url = server ? `http://127.0.0.1:${server.address().port}/${encodeURIComponent(basename(absPath))}` : `file://${absPath}`;
+  // BENCHMARK_OFFLINE=1 points the browser at a dead proxy, so any attempt to
+  // reach the network fails as it would with no connection at all.
+  const browser = await chromium.launch({
+    headless: true,
+    args: process.env.BENCHMARK_OFFLINE === '1'
+      ? ['--proxy-server=127.0.0.1:9', '--proxy-bypass-list=127.0.0.1:0']
+      : []
+  });
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    const assetRouting = await installBrowserAssets(page);
+    const blockedExternal = () => (assetRouting.missing || []).map(u => 'unpinned external request blocked: ' + u);
+    if (process.env.BENCHMARK_RECORD_REQUESTS) {
+      const sink = process.env.BENCHMARK_RECORD_REQUESTS;
+      page.on('request', r => {
+        const u = r.url();
+        if (!/^https?:\/\/(127\.0\.0\.1|localhost)/.test(u) && /^https?:/.test(u)) {
+          try { fsSync.appendFileSync(sink, u + '\n'); } catch (e) {}
+        }
+      });
+    }
 
   const consoleErrors = [];
   page.on("console", (msg) => {
     if (msg.type() === "error") consoleErrors.push(msg.text());
   });
   page.on("pageerror", (err) => consoleErrors.push(String(err)));
+  await page.addInitScript(installDeckProbe);
 
-  await page.goto(`file://${absPath}`, { waitUntil: "domcontentloaded", timeout: maxWaitMs });
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: maxWaitMs });
+  const isDeck = await page.evaluate(() => Boolean(document.querySelector('.deckgl.html-widget') || document.querySelector('.mosaic_gl.html-widget')));
+  if (isDeck) {
+    const measured = await waitForDeck(page, expectedRows, maxWaitMs);
+    consoleErrors.push(...blockedExternal());
+    const success = measured.success && consoleErrors.length === 0;
+    console.log(JSON.stringify({...measured, success, render_ms: success ? measured.render_ms : null,
+      method: 'deckgl_semantic_frame', observed_rows: measured.rows ?? null,
+      expected_rows: expectedRows, console_errors: consoleErrors, served: Boolean(server)}));
+    await browser.close();
+    if (server) server.close();
+    return;
+  }
   const result = await page.evaluate(
     async ({ maxWaitMs, stableFrames, expectedRows, minOpaque }) => {
       const nextFrame = () =>
@@ -98,6 +159,23 @@ async function measureRender() {
         }
       };
 
+      const rasterImages = new Map();
+      const rasterReady = href => {
+        if (!rasterImages.has(href)) {
+          const img = new Image();
+          rasterImages.set(href, {ready: false});
+          img.onload = () => {
+            try {
+              const c = document.createElement('canvas'); c.width = c.height = 128;
+              const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, 128, 128);
+              const px = ctx.getImageData(0, 0, 128, 128).data;
+              rasterImages.get(href).ready = px.some((v, i) => i % 4 === 3 && v > 0);
+            } catch (_) { /* undecodable or cross-origin images cannot pass */ }
+          };
+          img.src = href;
+        }
+        return rasterImages.get(href).ready;
+      };
       const svgMarks = () => {
         const plotly = document.querySelectorAll(
           ".scatterlayer .trace path, .scatterlayer .trace .point"
@@ -108,7 +186,7 @@ async function measureRender() {
           const images = svg.querySelectorAll("image");
           for (const image of images) {
             const href = image.getAttribute("href") || image.getAttribute("xlink:href") || "";
-            if (href.length > 0) return { method: "mosaic_raster", count: null };
+            if (href.length > 0 && rasterReady(href)) return { method: "mosaic_raster", count: null };
           }
         }
 
@@ -132,12 +210,19 @@ async function measureRender() {
         const marks = svgMarks();
         if (marks && marks.count === null) return { method: marks.method, rows: null };
         if (marks) {
-          const enough = expectedRows > 0 ? marks.count >= expectedRows : marks.count > 5;
+          const enough = expectedRows > 0 ? marks.count === expectedRows : marks.count > 5;
           if (enough) return { method: marks.method, rows: marks.count };
         }
 
         const px = samplePixels();
-        if (px && px.opaque > minOpaque) return { method: "canvas", rows: null };
+        const traces = document.querySelector('.js-plotly-plot')?._fullData;
+        if (px && px.opaque > minOpaque && Array.isArray(traces)) {
+          const rows = traces.reduce((n, trace) => n + (trace.x?.length || 0), 0);
+          const valid = traces.every(t => t.visible !== false && t.opacity !== 0 &&
+            t.x?.length === t.y?.length && [0, Math.floor(t.x.length/2), t.x.length-1].every(
+              i => Number.isFinite(t.x[i]) && Number.isFinite(t.y[i])));
+          if (valid && rows === expectedRows) return { method: 'plotly_webgl', rows };
+        }
 
         const img = document.querySelector("img[src]");
         if (img && img.complete && img.naturalWidth > 0) return { method: "img", rows: null };
@@ -185,8 +270,13 @@ async function measureRender() {
   );
 
   await browser.close();
+  if (server) server.close();
 
-  if (consoleErrors.length > 0) result.console_errors = consoleErrors.slice(0, 5);
+  if (consoleErrors.length > 0) {
+    result.console_errors = consoleErrors.slice(0, 5);
+    result.success = false; result.render_ms = null;
+  }
+  result.served = Boolean(server);
   console.log(JSON.stringify(result));
 }
 

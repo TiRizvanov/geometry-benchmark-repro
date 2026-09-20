@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """Validate candidate completeness and report dispersion without deleting outliers."""
-import argparse, csv, hashlib, json, math, statistics
+import argparse, csv, hashlib, json, math, re, statistics
 from collections import defaultdict
 from pathlib import Path
+
+
+PACKAGE_PATCHES = {'rDeckgl': {'BenchmarkPatch': 'patches/rdeckgl-polygon-batches.patch',
+                               'BenchmarkExportPatch': 'patches/rdeckgl-json-export.patch',
+                               'BenchmarkTransportPatch': 'patches/rdeckgl-arrow-transport.patch'},
+                   'rMosaic': {'BenchmarkRowsPatch': 'patches/rmosaic-row-conversion.patch',
+                               'BenchmarkConPatch': 'patches/rmosaic-con-reuse.patch'}}
 
 
 def verify(root, publication=True):
@@ -16,17 +23,20 @@ def verify(root, publication=True):
         assert len(content) == item['bytes'], item['name'] + ' size mismatch'
     for field in ('started_utc', 'created_utc', 'hardware', 'packages', 'source_files', 'browser_version'):
         assert manifest.get(field), 'missing provenance: ' + field
-    assert manifest['packages']['rDeckgl']['Repository'] == 'Local-patched-CRAN'
-    assert manifest['packages']['rDeckgl']['BenchmarkPatch'] == manifest['source_files']['patches/rdeckgl-polygon-batches.patch']
-    if 'BenchmarkExportPatch' in manifest['packages']['rDeckgl'] or 'patches/rdeckgl-json-export.patch' in manifest['source_files']:
-        assert manifest['packages']['rDeckgl']['BenchmarkExportPatch'] == manifest['source_files']['patches/rdeckgl-json-export.patch']
-    mosaic = manifest['packages']['rMosaic']
-    rows_patch = 'patches/rmosaic-row-conversion.patch'
-    if rows_patch in manifest['source_files'] or 'BenchmarkRowsPatch' in mosaic or mosaic['Version'] != '0.1.3':
-        assert mosaic['Repository'] == 'Local-patched-CRAN', 'rMosaic patched runtime repository mismatch'
-        assert mosaic.get('BenchmarkRowsPatch') and mosaic['BenchmarkRowsPatch'] == manifest['source_files'].get(rows_patch), 'rMosaic row patch identity mismatch'
-    else:
-        assert mosaic['Repository'] == 'CRAN', 'rMosaic historical runtime repository mismatch'
+    # A run measured either a patched CRAN build, which names every patch its
+    # tree carried, or a CRAN release, which carries no patch identity. The
+    # patch files stay in the tree either way, so only the build says which.
+    for package, patches in PACKAGE_PATCHES.items():
+        identity = manifest['packages'][package]
+        if identity['Repository'] == 'Local-patched-CRAN' or any(f in identity for f in patches):
+            assert identity['Repository'] == 'Local-patched-CRAN', package + ' patched runtime repository mismatch'
+            for field, patch in patches.items():
+                assert (field in identity) == (patch in manifest['source_files']), package + ' ' + field + ' identity mismatch'
+                if field in identity:
+                    assert identity[field] == manifest['source_files'][patch], package + ' ' + field + ' identity mismatch'
+        else:
+            assert identity['Repository'] == 'CRAN', package + ': a runtime without patch identity must be the CRAN release'
+            assert re.fullmatch(r'\d+\.\d+(\.\d+)?', identity['Version']), package + ': ' + identity['Version'] + ' is not a released version'
     kind = ('geometry_static' if (root/'geometry_static_raw.csv').exists()
             else 'geometry' if (root/'geometry_raw.csv').exists()
             else 'memory' if (root/'memory_raw.csv').exists()

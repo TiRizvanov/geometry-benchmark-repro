@@ -8,24 +8,21 @@ incomplete attempts separate.
 
 These experiments measure R package workflows, not RStudio, the SQLRooms Canvas
 application, steady-state interaction FPS, or intrinsic format superiority.
-The measured builds are now on CRAN as rDeckgl 0.2.0 and rMosaic 0.2.0, whose
-sources are identical to them (paper/scripts/verify_cran_release.py); a rerun
-may install those releases directly instead of patching. The recipes below are
-kept because they are what produced the promoted runs, whose manifests record
-the pre-release versions. Setup installs the development builds measured:
+Setup installs rDeckgl 0.2.0 and rMosaic 0.2.0 from CRAN
+(`benchmarks/setup_cran_packages.R`, pinned by tarball checksum). The patch
+recipes `setup_rdeckgl_patch.R` and `setup_rmosaic_patch.R` build the same
+sources as the pre-release 0.1.0.9008 and 0.1.3.9003 and are kept because run
+sets before 2026-09-20 measured them. What the releases add:
 
-- rDeckgl 0.1.0.9008: CRAN 0.1.0 plus `patches/rdeckgl-polygon-batches.patch`
-  (multi-batch polygons), `patches/rdeckgl-json-export.patch` (column-based
-  JSON export of plain SQL rows) and `patches/rdeckgl-arrow-transport.patch`.
-  The last patch exports `format = "arrow"` query nodes straight from DuckDB
+- rDeckgl 0.2.0: multi-batch polygons, column-based JSON export of plain SQL
+  rows, and the Arrow transport that exports `format = "arrow"` query nodes straight from DuckDB
   (`COPY ... (FORMAT ARROWS)` when the nanoarrow extension loads, otherwise
   Arrow record-batch streaming, otherwise `COPY ... (FORMAT PARQUET)`) and
   binds those tables to standard deck.gl layers as binary attributes. Rows for
   such nodes never pass through R; the node records `__export_method`.
-- rMosaic 0.1.3.9003: CRAN 0.1.3 plus `patches/rmosaic-row-conversion.patch`
-  and `patches/rmosaic-con-reuse.patch` (`mosaic(con = )` queries an existing
+- rMosaic 0.2.0: faster row conversion, and `mosaic(con = )` queries an existing
   DuckDB connection in place; SQL-string data elements; the same export ladder
-  for WASM file transport).
+  for WASM file transport.
 - dbVisuals 0.1.0.9003 (viewer bundle 0.2.10) is not on CRAN; it is installed
   from the local source checkout by `benchmarks/setup_dbvisuals_source.R`,
   which records the SHA-256 of every source file in
@@ -65,8 +62,7 @@ Run from this repository root:
 Rscript -e 'renv::restore(prompt = FALSE)'
 npm ci
 npx playwright install chromium
-Rscript benchmarks/setup_rdeckgl_patch.R
-Rscript benchmarks/setup_rmosaic_patch.R
+Rscript benchmarks/setup_cran_packages.R
 Rscript benchmarks/setup_dbvisuals_source.R
 Rscript benchmarks/verify/test_manifest.R
 python3 benchmarks/verify/test_mosaic_identity.py

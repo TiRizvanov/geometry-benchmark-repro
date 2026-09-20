@@ -1,6 +1,8 @@
 #!/usr/bin/env Rscript
 # Rebuild the CRAN base plus the checked-in polygon, JSON export and Arrow
-# transport fixes (0.1.0.9008).
+# transport fixes (0.1.0.9008). The same sources are now CRAN rDeckgl 0.2.0, so
+# a new run set can install that release instead; this recipe reproduces the
+# build the promoted runs recorded.
 # Does not modify the renv cache or the user's source checkout.
 root <- normalizePath(getwd())
 patch_file <- file.path(root,"patches/rdeckgl-polygon-batches.patch")

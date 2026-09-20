@@ -20,9 +20,10 @@ not combine these results with earlier candidates or historical 5M timings.
 The sections below document archived experiments, not the current manuscript
 workflow. Do not substitute their old CSVs or timings for the new candidates.
 
-The base rendering packages are released on CRAN:
-[rDeckgl](https://cran.r-project.org/package=rDeckgl) and
-[rMosaic](https://cran.r-project.org/package=rMosaic).
+The rendering packages are released on CRAN:
+[rDeckgl](https://cran.r-project.org/package=rDeckgl) 0.2.0 and
+[rMosaic](https://cran.r-project.org/package=rMosaic) 0.2.0 carry the sources
+measured here as the pre-release builds 0.1.0.9008 and 0.1.3.9003.
 
 ## Repository Structure
 

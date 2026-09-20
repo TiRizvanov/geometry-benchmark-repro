@@ -8,8 +8,11 @@ incomplete attempts separate.
 
 These experiments measure R package workflows, not RStudio, the SQLRooms Canvas
 application, steady-state interaction FPS, or intrinsic format superiority.
-The released base is rMosaic 0.1.3 and rDeckgl 0.1.0. Setup installs the
-development builds actually measured:
+The measured builds are now on CRAN as rDeckgl 0.2.0 and rMosaic 0.2.0, whose
+sources are identical to them (paper/scripts/verify_cran_release.py); a rerun
+may install those releases directly instead of patching. The recipes below are
+kept because they are what produced the promoted runs, whose manifests record
+the pre-release versions. Setup installs the development builds measured:
 
 - rDeckgl 0.1.0.9008: CRAN 0.1.0 plus `patches/rdeckgl-polygon-batches.patch`
   (multi-batch polygons), `patches/rdeckgl-json-export.patch` (column-based

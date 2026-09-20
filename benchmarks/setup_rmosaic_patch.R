@@ -1,6 +1,8 @@
 #!/usr/bin/env Rscript
 # Rebuild CRAN rMosaic 0.1.3 plus the exact checked-in row conversion and
-# connection reuse fixes (0.1.3.9003).
+# connection reuse fixes (0.1.3.9003). The same sources are now CRAN rMosaic
+# 0.2.0, so a new run set can install that release instead; this recipe
+# reproduces the build the promoted runs recorded.
 # Run from the benchmark repository; never modify source checkouts/renv caches.
 root <- normalizePath(getwd())
 patch_file <- file.path(root, "patches/rmosaic-row-conversion.patch")

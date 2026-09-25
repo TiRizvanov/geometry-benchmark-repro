@@ -107,7 +107,7 @@ write_run_manifest <- function(out_dir, status, script, extra = list()) {
   }
   manifest$node_version <- system2("node", "--version", stdout = TRUE)
   manifest$playwright_version <- system2("node", c("-p", shQuote("require('playwright/package.json').version")), stdout = TRUE)
-  manifest$browser_version <- system2("node", c("-e", shQuote("require('playwright').chromium.launch({headless:true}).then(async b=>{console.log(b.version());await b.close()})")), stdout = TRUE)
+  manifest$browser_version <- system2("node", c("-e", shQuote("require('playwright').chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH||undefined}).then(async b=>{console.log(b.version());await b.close()})")), stdout = TRUE)
   packages <- intersect(c("rDeckgl", "rMosaic", "dbVisuals", "htmlwidgets", "duckdb", "arrow", "nanoarrow", "adbcdrivermanager", "ggplot2", "plotly"), rownames(installed.packages()))
   manifest$packages <- setNames(lapply(packages, function(p) {
     d <- packageDescription(p)

@@ -7,7 +7,8 @@ writeLines("observed test data", file.path(out, "raw.csv"))
 write_run_manifest(out, "smoke", "benchmarks/verify/test_manifest.R")
 m <- jsonlite::fromJSON(file.path(out, "manifest.json"))
 stopifnot(!is.null(m$packages), nzchar(m$started_utc), nzchar(m$node_version),
-          !is.null(m$hardware), !is.null(m$source_files), !is.null(m$browser_version))
+          !is.null(m$hardware), !is.null(m$source_files),
+          length(m$browser_version) == 1L, nzchar(m$browser_version))
 stopifnot(length(m$source_files) > 0, length(m$packages$rDeckgl$binding_md5) == 1L,
           nzchar(m$packages$rDeckgl$binding_md5),
           m$r_gc_mem_grow == Sys.getenv("R_GC_MEM_GROW", unset = "default"))

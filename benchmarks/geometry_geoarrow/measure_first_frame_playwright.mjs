@@ -145,6 +145,7 @@ async function main() {
     // reach the network fails exactly as it would on a machine with no
     // connection. Used to prove the measurement needs nothing but local files.
     browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
       headless: true,
       args: process.env.BENCHMARK_OFFLINE === '1'
         ? ['--proxy-server=127.0.0.1:9', '--proxy-bypass-list=127.0.0.1:0']

@@ -1,0 +1,3 @@
+# Preserve exact recorded/source bytes, including intentional LF or CRLF.
+# Automatic newline conversion invalidates historical checksums.
+* -text

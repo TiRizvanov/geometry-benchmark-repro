@@ -1,5 +1,39 @@
 # Benchmark Measurement-Validity Audit
 
+## Current status — 25 September 2026
+
+The audit below concerns historical revision `463a290`, not 22 unresolved
+defects in today's harness. This review starts at `59456e5`; the current run
+family is `outputs_package_release_9010_20260920`. See
+[the pinned reproduction recipe](PACKAGE_BENCHMARKS.md).
+
+Supported point bindings, widget-save timing, medians/quartiles, warmup,
+rotated order and provenance gates are already in the baseline. This cleanup
+restores a pinned geometry worker, rejects corrupt cached assets and permits
+an explicit browser path; historical results and hashes are unchanged.
+Twelve deck.gl completion fixtures passed in WSL2/Chromium 149, not a timing
+replication of the publication's Mac environment.
+
+Remaining limits:
+
+- **Mosaic raster completion:** nonzero image alpha, not verified aggregate
+  contents or row counts. A correct-data oracle and wrong-data negative test
+  remain necessary before relying on a new raster run.
+- **Mosaic startup:** the measured path materializes R rows with default WASM
+  transport, not the alternative SQL/Arrow-file path.
+- **Native rMosaic memory:** setup plus a separate aggregation query, excluding
+  browser rendering and a complete Shiny interaction.
+- **Metrics:** serialized bytes are not RAM; independent process peaks are not
+  a simultaneous total, and observed sizes do not establish capacity.
+- **Scope:** these are R-workflow baselines, not Canvas performance. Individual
+  chart-recreation checks do not transfer their timings to the app.
+- **Reproduction:** rerun repaired geometry on the publication setup before
+  freezing results; the guarded memory matrix is Mac-specific.
+
+No new benchmark family or manuscript change is selected here.
+
+---
+
 ## Purpose and scope
 
 This document audits whether the benchmark implementations committed at

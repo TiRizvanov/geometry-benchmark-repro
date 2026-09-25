@@ -19,7 +19,8 @@ sets before 2026-09-20 measured them. What the releases add:
   (`COPY ... (FORMAT ARROWS)` when the nanoarrow extension loads, otherwise
   Arrow record-batch streaming, otherwise `COPY ... (FORMAT PARQUET)`) and
   binds those tables to standard deck.gl layers as binary attributes. Rows for
-  such nodes never pass through R; the node records `__export_method`.
+  eligible nodes avoid R data-frame/per-row hydration; Arrow handles and buffers
+  can still pass through R. The node records `__export_method`.
 - rMosaic 0.2.0: faster row conversion, and `mosaic(con = )` queries an existing
   DuckDB connection in place; SQL-string data elements; the same export ladder
   for WASM file transport.
@@ -31,9 +32,9 @@ sets before 2026-09-20 measured them. What the releases add:
   sources with the same ladder and the viewer binds `ScatterplotLayer` panels
   as binary attributes with linked selection as an alpha mask.
 
-All three carry explicit patch or source checksums in their installed
-DESCRIPTION or identity record, and every run manifest records them together
-with duckdb 1.5.1 (the renv lockfile). Earlier candidates (0.1.0.9003 through
+Run manifests record package versions and available runtime/source identities;
+the CRAN installer separately verifies archive checksums. The publication runs
+use duckdb 1.5.1 (the renv lockfile). Earlier candidates (0.1.0.9003 through
 0.1.0.9005 run sets) use different runtime/methodology and must not be pooled
 with the current recipe.
 
@@ -62,22 +63,37 @@ Run from this repository root:
 Rscript -e 'renv::restore(prompt = FALSE)'
 npm ci
 npx playwright install chromium
+python3 tools/fetch_browser_assets.py
 Rscript benchmarks/setup_cran_packages.R
+export DBVISUALS_SOURCE=/absolute/path/to/dbVisuals2/r-package
 Rscript benchmarks/setup_dbvisuals_source.R
 Rscript benchmarks/verify/test_manifest.R
+python3 benchmarks/verify/test_browser_assets.py
 python3 benchmarks/verify/test_mosaic_identity.py
 Rscript benchmarks/verify/build_endpoint_fixtures.R /tmp/dbviz-fixtures
 node benchmarks/verify/test_render_endpoints.mjs /tmp/dbviz-fixtures
 ```
 
-The patch recipe verifies the original CRAN JavaScript checksum, applies the
-exact checked-in patches and installs into `.benchmark-library/`, without
-editing the renv cache or another source checkout. Benchmark scripts select
-that library and record both development versions and all three patch checksums.
-The installer removes the CRAN tarball's stale MD5 list after patching; it
-describes the original archive, not the local build. Installation and runtime
-version/patch checks must still succeed. Do not relabel an unpatched
-run as patched or silently change a package during a run.
+The current installer verifies the CRAN 0.2.0 tarball checksums and installs into
+`.benchmark-library/`, without modifying the renv cache or another checkout.
+The lockfile supplies the remaining R dependencies; the explicit installer selects
+the measured releases. Historical patch installers remain only for earlier runs.
+Do not relabel a run or silently change packages during it.
+
+Use dbVisuals source revision `623041f2f652cd9162570b14f02c8b59ab6beb79` to
+reproduce the 20 September run set. Its `mosaic_gl()` widget is the measured
+`dbvisuals` series, not SQLRooms Canvas. Set `DBVISUALS_SOURCE` to that checkout's
+`r-package` directory. The repository remains private pending author approval.
+
+Use Linux-native R, Node and Chromium for WSL2 correctness checks. Optional
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` overrides the pinned default browser;
+the Chromium 149 local checks are not publication timings (Chromium 136).
+The full guarded timing/memory matrix remains macOS-specific.
+
+Asset setup verifies pinned hashes, including the GeoArrow 0.3.0 worker and
+license; corrupted cached bytes fail without changing `browser_assets.lock`.
+Preserve historical source/evidence bytes and manifests. `.gitattributes`
+prevents conversion in fresh checkouts but does not repair existing CRLF changes.
 
 ## Measurements
 
@@ -87,7 +103,7 @@ Run these sequentially, without concurrent builds or other benchmark jobs.
 `caffeinate`, skipping stages whose guard record already exists:
 
 ```sh
-caffeinate -dims ./benchmarks/run_release_matrix.sh outputs_package_release_9006_20260915
+caffeinate -dims ./benchmarks/run_release_matrix.sh outputs_package_local_recheck_YYYYMMDD
 ```
 
 The stages, each wrapped in the external guard (macOS only; it samples the
@@ -143,7 +159,8 @@ source checksums identify the uncommitted implementation actually exercised.
 - Geometry paths share a prepared DBI connection. Query/export, transport,
   construction, HTML export and a semantic browser endpoint are separate.
   The legacy `GeoParquet` method name denotes a Parquet file with WKB here;
-  its pinned CDN decoder load is included in browser timing.
+  its pinned decoder is served locally by the browser harness. Decoder loading
+  remains in browser timing; internet latency does not.
   An earlier candidate contained one no-frame observation. Subsequent bounded
   checks showed that the routine local-loader 404 messages also occur in
   successful renders; those messages alone do not diagnose failure. A delayed

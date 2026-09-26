@@ -75,6 +75,7 @@ async function measureRender() {
   // BENCHMARK_OFFLINE=1 points the browser at a dead proxy, so any attempt to
   // reach the network fails as it would with no connection at all.
   const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     headless: true,
     args: process.env.BENCHMARK_OFFLINE === '1'
       ? ['--proxy-server=127.0.0.1:9', '--proxy-bypass-list=127.0.0.1:0']

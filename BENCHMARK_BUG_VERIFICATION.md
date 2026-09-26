@@ -1,5 +1,9 @@
 # Independent verification of the measurement-validity audit
 
+Historical verification of `463a290` and the package versions listed below.
+For the current release evidence and unresolved boundaries, start with the
+[25 September status](VALIDITY_AUDIT.md#current-status--25-september-2026).
+
 Companion to `VALIDITY_AUDIT.md`. That document lists 22 findings against the
 benchmarks at `463a290`. This one records what happened when they were checked
 independently on a second machine, which of them reproduce, and what turned up

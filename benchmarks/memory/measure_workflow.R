@@ -13,8 +13,13 @@
 #   rmosaic_native      rMosaic raster spec on the existing connection -> saveWidget
 #   rmosaic_native_copy rMosaic raster spec with the table copied through R
 # Optional --browser=true then loads the export in headless Chromium through
-# a local HTTP server and waits for the completion endpoint; the browser
-# processes stay inside this process group so the monitor attributes them.
+# a local HTTP server and waits for the completion endpoint; Playwright starts
+# the browser in its own session, and the monitor reaches it through the
+# parent-pid tree of this process.
+#
+# Scene parameters are the timing harness's (benchmark_figures.R): a 1280x720
+# canvas for every backend (ggplot2 PNG at 150 dpi, deck.gl panel), 4 px point
+# diameter, one constant colour, alpha ~0.7, and ggplot2 rasterised with ragg.
 if (dir.exists(".benchmark-library/rDeckgl")) .libPaths(c(normalizePath(".benchmark-library"), .libPaths()))
 suppressPackageStartupMessages({library(DBI); library(duckdb)})
 args <- commandArgs(TRUE)
@@ -27,14 +32,25 @@ n <- as.numeric(arg("n", "0")); use_browser <- identical(tolower(arg("browser", 
 browser_timeout <- as.integer(arg("browser-timeout", "600000"))
 memory_limit <- arg("duckdb-memory-limit", "")
 stopifnot(file.exists(db), nzchar(method), nzchar(out), n > 0)
+# Shared scene: 1280x720 px at 150 dpi, point diameter 4 px (ggplot2 `size` in
+# mm, calibrated by rendering one point with ragg: see PACKAGE_BENCHMARKS.md).
+canvas_px <- c(width = 1280, height = 720)
+ggplot_dpi <- 150
+ggplot_point_size <- 0.9
+ggplot_device <- "ragg::agg_png"
+stopifnot(requireNamespace("ragg", quietly = TRUE))
 dir.create(out, recursive = TRUE, showWarnings = FALSE)
 # Rscript encodes spaces in --file paths as ~+~ on this platform.
 script <- normalizePath(gsub("~+~", " ", sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[[1]]), fixed = TRUE))
 repo <- normalizePath(file.path(dirname(script), "..", ".."))
 footprint <- function() {
   # phys_footprint of this process via /usr/bin/footprint is slow; ps RSS is a
-  # cheap self-report that the external monitor supersedes.
-  as.numeric(system2("ps", c("-o", "rss=", "-p", Sys.getpid()), stdout = TRUE)) * 1024
+  # cheap self-report that the external monitor supersedes (NA where ps is
+  # unavailable, e.g. in a restricted sandbox).
+  v <- tryCatch(suppressWarnings(system2("ps", c("-o", "rss=", "-p", Sys.getpid()), stdout = TRUE, stderr = FALSE)),
+                error = function(e) character(0))
+  v <- suppressWarnings(as.numeric(v))
+  if (length(v) != 1L || is.na(v)) NA_real_ else v * 1024
 }
 clock <- function() unname(proc.time()[["elapsed"]] * 1000)
 `%||%` <- function(a, b) if (is.null(a)) b else a
@@ -44,7 +60,9 @@ load_avg_1m <- function() {
 }
 result <- list(method = method, n_points = n, db_bytes = file.size(db), r_pid = Sys.getpid(),
                rss_start_bytes = footprint(), duckdb_memory_limit = memory_limit, ok = FALSE,
-               load_avg_1m = load_avg_1m())
+               load_avg_1m = load_avg_1m(), ggplot_device = ggplot_device,
+               ragg_version = as.character(utils::packageVersion("ragg")),
+               canvas_px = paste(canvas_px, collapse = "x"), point_diameter_px_target = 4)
 con <- dbConnect(duckdb(), dbdir = db, read_only = TRUE)
 if (nzchar(memory_limit)) dbExecute(con, sprintf("SET memory_limit='%s'", memory_limit))
 stopifnot(dbGetQuery(con, "SELECT COUNT(*) AS n FROM points")$n == n)
@@ -67,7 +85,7 @@ raster_spec <- list(params = list(pixel = 2),
   width = 800, height = 600, colorScale = "sqrt", colorScheme = "viridis")
 mosaic_gl_spec <- function() dbVisuals::mgl_spec(
   data = list(points = dbVisuals::mgl_data(type = "duckdb", query = "SELECT x, y FROM points", format = "arrow")),
-  hconcat = list(dbVisuals::mgl_deckgl(id = "main", width = 800, height = 600, tools = character(0),
+  hconcat = list(dbVisuals::mgl_deckgl(id = "main", width = canvas_px[["width"]], height = canvas_px[["height"]], tools = character(0),
     initialViewState = list(target = list(0, 0, 0), zoom = 6),
     layers = list(list("@@type" = "ScatterplotLayer", id = "points", data = "points",
       getPosition = "@@=[x, y]", getRadius = 2, radiusUnits = "pixels",
@@ -78,7 +96,7 @@ build <- switch(method,
   ggplot2 = function() {
     df <- dbGetQuery(con, "SELECT x, y FROM points")
     p <- ggplot2::ggplot(df, ggplot2::aes(x, y)) +
-      ggplot2::geom_point(colour = "#4B8BBE", size = 0.3, alpha = 0.7, stroke = 0) + ggplot2::theme_void()
+      ggplot2::geom_point(colour = "#4B8BBE", size = ggplot_point_size, alpha = 0.7, stroke = 0) + ggplot2::theme_void()
     list(type = "ggplot", obj = p, rows = nrow(df))
   },
   plotly_webgl = function() {
@@ -129,7 +147,9 @@ outcome <- tryCatch({
   result$rss_after_build_bytes <- footprint()
   if (built$value$type == "ggplot") {
     png <- file.path(out, "plot.png")
-    saved <- timed(suppressMessages(ggplot2::ggsave(png, plot = built$value$obj, width = 8, height = 6, dpi = 150)))
+    saved <- timed(suppressMessages(ggplot2::ggsave(png, plot = built$value$obj, device = ragg::agg_png,
+      width = canvas_px[["width"]] / ggplot_dpi, height = canvas_px[["height"]] / ggplot_dpi, units = "in", dpi = ggplot_dpi)))
+    result$ragg_loaded <- isNamespaceLoaded("ragg")
     result$save_ms <- saved$ms; result$artifact_bytes <- file.size(png); result$artifact <- "png"
   } else {
     saved <- timed(htmlwidgets::saveWidget(built$value$obj, html, selfcontained = FALSE))
@@ -155,6 +175,8 @@ outcome <- tryCatch({
                         stdout = TRUE, stderr = file.path(out, "browser.err"))
     browser <- jsonlite::fromJSON(tail(rendered, 1L))
     result$browser <- browser
+    result$webgl_renderer <- browser$webgl_renderer %||% NA_character_
+    result$load_mode <- browser$load_mode %||% NA_character_
     result$render_ms <- browser$render_ms
     if (!isTRUE(browser$success)) stop("browser completion failed: ", paste(browser$error, browser$method))
     result$total_ms <- result$total_ms + result$render_ms

@@ -47,10 +47,19 @@ out <- arg("out", "benchmarks/geometry_geoarrow/outputs_static")
 sizes <- as.integer(strsplit(arg("n", "500,2000,5000,10000,20000,30000,50000,100000"), ",", fixed = TRUE)[[1]])
 reps <- as.integer(arg("replicates", "5"))
 dpi <- as.numeric(arg("dpi", "150"))
+# ggplot2 rasterises through ragg, as in the point stages (B1); the device is
+# recorded in the manifest. Canvas unchanged (8 x 6 in at 150 dpi).
+ggplot_device <- "ragg::agg_png"
+stopifnot(requireNamespace("ragg", quietly = TRUE))
 vertices <- 32L
 status <- arg("status", "pilot")
 stopifnot(reps >= 2, all(sizes > 0))
 dir.create(out, recursive = TRUE, showWarnings = FALSE)
+# Optional pinned DuckDB extension directory (DUCKDB_EXTENSION_DIRECTORY): the
+# spatial extension is loaded from there instead of DuckDB's default location;
+# recorded in the manifest when set. Empty = default.
+duckdb_extension_dir <- Sys.getenv("DUCKDB_EXTENSION_DIRECTORY", unset = "")
+extension_directory_sql <- if (nzchar(duckdb_extension_dir)) sprintf("SET extension_directory='%s'", duckdb_extension_dir) else NULL
 clock <- function() unname(proc.time()[["elapsed"]] * 1000)
 time_it <- function(fun) {t <- clock(); value <- fun(); list(value = value, ms = clock() - t)}
 
@@ -96,7 +105,8 @@ run_one <- function(con, n, replicate) {
       ggplot2::theme_void())
     row$build_ms <- built$ms
     png <- tempfile(fileext = ".png")
-    saved <- time_it(function() suppressMessages(ggplot2::ggsave(png, plot = built$value, width = 8, height = 6, dpi = dpi)))
+    saved <- time_it(function() suppressMessages(ggplot2::ggsave(png, plot = built$value, device = ragg::agg_png,
+      width = 8, height = 6, dpi = dpi)))
     row$save_ms <- saved$ms
     row$png_bytes <- file.info(png)$size
     unlink(png)
@@ -112,6 +122,7 @@ all_rows <- list()
 for (n in sizes) {
   file <- tempfile(fileext = ".duckdb")
   con <- dbConnect(duckdb::duckdb(), dbdir = file)
+  if (!is.null(extension_directory_sql)) dbExecute(con, extension_directory_sql)
   dbExecute(con, "LOAD spatial")
   make_dataset(con, n)
   for (replicate in 0:reps) {
@@ -135,4 +146,7 @@ print(summary, n = 50)
 writeLines(capture.output(sessionInfo()), file.path(out, "session_info.txt"))
 write_run_manifest(out, status, "benchmark_static_geometry.R",
   extra = list(n_polygons = sizes, replicates = reps, vertices = vertices, ggplot_dpi = dpi,
-               approach = "ggplot2_static", generator = "identical to benchmark_package_geometry.R"))
+               ggplot_device = ggplot_device, ragg_version = as.character(utils::packageVersion("ragg")),
+               ragg_loaded = isNamespaceLoaded("ragg"), canvas_px = sprintf("%dx%d", 8 * dpi, 6 * dpi),
+               approach = "ggplot2_static", generator = "identical to benchmark_package_geometry.R",
+               duckdb_extension_directory = if (nzchar(duckdb_extension_dir)) duckdb_extension_dir else "default"))

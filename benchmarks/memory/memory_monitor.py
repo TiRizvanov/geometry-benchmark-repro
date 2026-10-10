@@ -3,10 +3,29 @@
 
 Like verify/run_guarded.py this is an external safety monitor on macOS
 (proc_pid_rusage phys_footprint over the child's process group and its
-descendants), not an OS-enforced quota. It samples every 0.25 s through libproc
-without spawning helper processes, records the executable name of every
-process so peaks can be attributed to the R process versus the browser, and
-kills the tree when the footprint, swap growth or wall-clock limit is exceeded.
+descendants), not an OS-enforced quota. It samples through libproc at the
+configured --interval (the release driver passes 0.05 s; the realised period is
+recorded as realised_interval_s) without spawning helper processes, records
+the executable name of every process so peaks can be attributed to the R
+process versus the browser, and kills the tree when the footprint, swap growth
+or wall-clock limit is exceeded.
+
+Two memory figures are kept per run. The sampled figures (peak_bytes) are the
+largest per-class sum of instantaneous phys_footprint seen in any pass: a lower
+bound that under-samples short runs. The high-water marks (hwm_bytes) come from
+rusage_info_v4.ri_lifetime_max_phys_footprint, the kernel's exact per-process
+lifetime maximum, read on every pass and once more when the child has exited
+but is not yet reaped (the value survives exit until the zombie is collected).
+r_peak_hwm_bytes is the largest lifetime maximum of any R-class process;
+browser_hwm_sum_bytes sums the lifetime maxima of every browser-class process
+ever seen, so it is an upper bound (the maxima need not be simultaneous and
+short-lived helpers are counted at their own peaks). A process that exits
+between two passes keeps the maximum it reported in its last pass, which is
+still >= every sampled value for it.
+
+Enumeration is restricted to the guarded child's process group and ppid tree
+(proc_listpgrppids / proc_listchildpids), not the whole machine, so a pass
+costs well under a millisecond.
 """
 import argparse
 import ctypes
@@ -24,6 +43,28 @@ class Usage(ctypes.Structure):
     _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in
         ('user_time', 'system_time', 'idle_wakeups', 'interrupt_wakeups', 'pageins',
          'wired_size', 'resident_size', 'phys_footprint', 'start_time', 'exit_time')]
+
+
+# struct rusage_info_v4 (sys/resource.h): 16-byte uuid then 35 uint64 fields;
+# ri_lifetime_max_phys_footprint is the 29th (byte offset 240, sizeof 296).
+# The layout is checked against the monitor's own process at start-up.
+RUSAGE_INFO_V4 = 4
+USAGE_V4_FIELDS = (
+    'user_time', 'system_time', 'pkg_idle_wkups', 'interrupt_wkups', 'pageins', 'wired_size',
+    'resident_size', 'phys_footprint', 'proc_start_abstime', 'proc_exit_abstime', 'child_user_time',
+    'child_system_time', 'child_pkg_idle_wkups', 'child_interrupt_wkups', 'child_pageins',
+    'child_elapsed_abstime', 'diskio_bytesread', 'diskio_byteswritten', 'cpu_time_qos_default',
+    'cpu_time_qos_maintenance', 'cpu_time_qos_background', 'cpu_time_qos_utility', 'cpu_time_qos_legacy',
+    'cpu_time_qos_user_initiated', 'cpu_time_qos_user_interactive', 'billed_system_time',
+    'serviced_system_time', 'logical_writes', 'lifetime_max_phys_footprint', 'instructions', 'cycles',
+    'billed_energy', 'serviced_energy', 'interval_max_phys_footprint', 'runnable_time')
+
+
+class UsageV4(ctypes.Structure):
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in USAGE_V4_FIELDS]
+
+
+assert ctypes.sizeof(UsageV4) == 296 and UsageV4.lifetime_max_phys_footprint.offset == 240
 
 
 # libproc structures for proc_pidinfo(PROC_PIDTBSDINFO): no process is spawned
@@ -50,6 +91,11 @@ LIBPROC.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ct
 LIBPROC.proc_pidinfo.restype = ctypes.c_int
 LIBPROC.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
 LIBPROC.proc_pid_rusage.restype = ctypes.c_int
+for _name in ('proc_listpgrppids', 'proc_listchildpids'):
+    if hasattr(LIBPROC, _name):
+        getattr(LIBPROC, _name).argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        getattr(LIBPROC, _name).restype = ctypes.c_int
+RESTRICTED_ENUMERATION = hasattr(LIBPROC, 'proc_listpgrppids') and hasattr(LIBPROC, 'proc_listchildpids')
 
 
 def process_table():
@@ -69,10 +115,67 @@ def process_table():
     return table
 
 
+def _pid_list(fn, key):
+    """Kernel-filtered pid list (process-group members or direct children)."""
+    count = fn(key, None, 0)
+    if count <= 0:
+        return []
+    buffer = (ctypes.c_int * (count + 64))()
+    count = fn(key, buffer, ctypes.sizeof(buffer))
+    return [pid for pid in buffer[:max(count, 0)] if pid > 0]
+
+
+# proc_pidinfo fails for a process that has exited but is not yet reaped, while
+# proc_pid_rusage still answers for it; the last known name keeps the zombie in
+# the final pass so its lifetime maximum is read.
+_NAME_CACHE = {}
+
+
+def _exists(pid):
+    """True while the kernel still knows the pid (alive or unreaped zombie)."""
+    return LIBPROC.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(UsageV4())) == 0
+
+
+def _name_of(pid):
+    info = BSDInfo()
+    if LIBPROC.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)) <= 0:
+        return _NAME_CACHE.get(pid) if _exists(pid) else None
+    name = info.pbi_name.decode(errors='replace') or info.pbi_comm.decode(errors='replace')
+    _NAME_CACHE[pid] = name
+    return name
+
+
 def members(group):
     """Processes in the child's process group plus every descendant of the
     group leader. Playwright starts Chromium in its own session, so the
-    browser and its helpers are only reachable through the parent-pid tree."""
+    browser and its helpers are only reachable through the parent-pid tree.
+    Only the group and that tree are enumerated (the whole process table used
+    to be walked, which made the realised sampling period about twice the
+    configured one)."""
+    if RESTRICTED_ENUMERATION:
+        pids = set(_pid_list(LIBPROC.proc_listpgrppids, group))
+        pids.add(group)
+        queue = [group]
+        visited = set()
+        while queue:
+            pid = queue.pop()
+            if pid in visited:
+                continue
+            visited.add(pid)
+            for child in _pid_list(LIBPROC.proc_listchildpids, pid):
+                pids.add(child)
+                queue.append(child)
+        out = {}
+        for pid in pids:
+            name = _name_of(pid)
+            if name is not None:
+                out[pid] = name
+        return out
+    return members_full_table(group)
+
+
+def members_full_table(group):
+    """Fallback: walk every process visible to libproc."""
     table = process_table()
     out = {pid: name for pid, (_, pgid, name) in table.items() if pgid == group}
     children = {}
@@ -157,31 +260,55 @@ def main():
     record_path = args.out / 'monitor.json'
     assert not record_path.exists(), 'Never overwrite a previous monitored run'
     def usage(pid):
-        value = Usage()
-        if LIBPROC.proc_pid_rusage(pid, 0, ctypes.byref(value)) != 0:
+        value = UsageV4()
+        if LIBPROC.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(value)) != 0:
             return None
-        return dict(pid=pid, footprint_bytes=value.phys_footprint, rss_bytes=value.resident_size)
+        return dict(pid=pid, footprint_bytes=value.phys_footprint, rss_bytes=value.resident_size,
+                    lifetime_max_footprint_bytes=value.lifetime_max_phys_footprint,
+                    exited=bool(value.proc_exit_abstime))
+
+    def child_exited(pid):
+        """True once the child has exited, whether or not it has been reaped.
+        Checked through rusage rather than Popen.poll(), which reaps the zombie
+        and with it the lifetime maximum we still want to read."""
+        value = UsageV4()
+        if LIBPROC.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(value)) != 0:
+            return True
+        return bool(value.proc_exit_abstime)
 
     own = usage(os.getpid())
     assert own and own['footprint_bytes'] > 0, 'Memory monitor unavailable'
+    # Layout check for rusage_info_v4: the v0 footprint must match and the
+    # lifetime maximum can never be below the instantaneous footprint.
+    legacy = Usage()
+    assert LIBPROC.proc_pid_rusage(os.getpid(), 0, ctypes.byref(legacy)) == 0
+    assert legacy.phys_footprint == own['footprint_bytes'], 'rusage_info_v4 layout mismatch (phys_footprint)'
+    assert own['lifetime_max_footprint_bytes'] >= own['footprint_bytes'], 'rusage_info_v4 layout mismatch (lifetime max)'
     swap_start = swap_used_bytes()
     record = dict(command=command, cwd=str(Path.cwd()), started_utc=datetime.now(timezone.utc).isoformat(),
                   load_avg_1m_start=os.getloadavg()[0],
                   wall_limit_seconds=args.seconds, footprint_limit_bytes=int(args.memory_gib * 1024 ** 3),
                   swap_growth_limit_bytes=int(args.swap_growth_gib * 1024 ** 3), swap_used_start_bytes=swap_start,
-                  sample_interval_s=args.interval)
+                  sample_interval_s=args.interval, enumeration='pgid+ppid-tree' if RESTRICTED_ENUMERATION else 'full-table',
+                  hwm_source='rusage_info_v4.ri_lifetime_max_phys_footprint')
     record_path.write_text(json.dumps(record, indent=2) + '\n')
     start = time.monotonic()
     peak = {'group': 0, 'r': 0, 'browser': 0, 'other': 0}
     peak_pid = {}
+    # pid -> (class, comm, lifetime max phys_footprint as of its last pass)
+    hwm_pid = {}
     peak_swap_growth = 0
     outcome = 'exited'
     samples = 0
     with (args.out / 'command.log').open('w') as log, (args.out / 'memory.jsonl').open('w') as memory:
         child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         record['pid'] = child.pid
+        next_tick = time.monotonic()
         try:
-            while child.poll() is None:
+            while True:
+                # Decide before sampling, so the pass that follows the exit still
+                # reads the zombie's lifetime maximum before the child is reaped.
+                exited = child_exited(child.pid)
                 group = members(child.pid)
                 sampled = []
                 by_class = {'r': 0, 'browser': 0, 'other': 0}
@@ -195,6 +322,8 @@ def main():
                     sampled.append(u)
                     by_class[kind] += u['footprint_bytes']
                     peak_pid[pid] = max(peak_pid.get(pid, 0), u['footprint_bytes'])
+                    previous = hwm_pid.get(pid)
+                    hwm_pid[pid] = (kind, comm, max(previous[2] if previous else 0, u['lifetime_max_footprint_bytes']))
                 footprint = sum(by_class.values())
                 peak['group'] = max(peak['group'], footprint)
                 for kind in by_class:
@@ -212,10 +341,18 @@ def main():
                     outcome = 'swap_guard'
                 elif elapsed > args.seconds:
                     outcome = 'wall_timeout'
+                if exited:
+                    break
                 if outcome != 'exited':
                     stop(child)
                     break
-                time.sleep(args.interval)
+                # Fixed ticks: the pass cost does not accumulate into the period.
+                next_tick += args.interval
+                now = time.monotonic()
+                if next_tick < now:
+                    next_tick = now
+                time.sleep(max(0.0, next_tick - now))
+            child.wait()
         finally:
             if child.poll() is None or members(child.pid):
                 stop(child)
@@ -227,11 +364,19 @@ def main():
             if wall - elapsed > 30:
                 record['outcome_before_sleep_flag'] = outcome
                 outcome = 'slept'
+            hwm = {'r_peak_hwm_bytes': max([v[2] for v in hwm_pid.values() if v[0] == 'r'], default=0),
+                   'browser_hwm_sum_bytes': sum(v[2] for v in hwm_pid.values() if v[0] == 'browser'),
+                   'other_hwm_sum_bytes': sum(v[2] for v in hwm_pid.values() if v[0] == 'other'),
+                   'group_hwm_sum_bytes': sum(v[2] for v in hwm_pid.values())}
             record.update(exit_code=child.returncode, outcome=outcome, elapsed_s=elapsed,
                           load_avg_1m_end=os.getloadavg()[0],
                           wall_seconds=wall, sleep_seconds=max(0.0, wall - elapsed),
-                          samples=samples, peak_bytes=peak, peak_swap_growth_bytes=peak_swap_growth,
+                          samples=samples, realised_interval_s=(elapsed / samples if samples else None),
+                          peak_bytes=peak, peak_swap_growth_bytes=peak_swap_growth,
                           peak_pid_bytes={str(k): v for k, v in peak_pid.items()},
+                          hwm_bytes=hwm,
+                          hwm_pid_bytes={str(k): dict(cls=v[0], comm=v[1], lifetime_max_footprint_bytes=v[2])
+                                         for k, v in hwm_pid.items()},
                           remaining_group_pids=list(members(child.pid)),
                           finished_utc=finished.isoformat())
             record_path.write_text(json.dumps(record, indent=2) + '\n')

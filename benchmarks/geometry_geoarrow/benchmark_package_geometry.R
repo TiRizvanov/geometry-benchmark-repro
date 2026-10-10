@@ -48,13 +48,38 @@ status <- arg("status", "pilot")
 timeout <- as.integer(arg("browser-timeout-ms", "60000"))
 stopifnot(reps >= 3, all(sizes > 0))
 dir.create(out, recursive = TRUE, showWarnings = FALSE)
+# Optional pinned DuckDB extension directory (DUCKDB_EXTENSION_DIRECTORY): the
+# spatial extension is loaded from there instead of DuckDB's default location;
+# recorded in the manifest when set. Empty = default.
+duckdb_extension_dir <- Sys.getenv("DUCKDB_EXTENSION_DIRECTORY", unset = "")
+extension_directory_sql <- if (nzchar(duckdb_extension_dir)) sprintf("SET extension_directory='%s'", duckdb_extension_dir) else NULL
 clock <- function() unname(proc.time()[["elapsed"]] * 1000)
 earcut_worker <- file.path(repo_root, "benchmarks/lib/vendor/earcut-worker.min.js")
 stopifnot(file.exists(earcut_worker))
 time_it <- function(fun) {t <- clock(); value <- fun(); list(value = value, ms = clock() - t)}
 
-make_spec <- function(data) list(
-  initialViewState = list(target = list(0, 0, 0), zoom = 0),
+# The scene is fitted to the data. make_dataset() lays n polygons on a
+# side x side unit grid (side = ceiling(sqrt(n))) with radii 0.25-0.45 units, so
+# the extent is about -0.6 .. side - 0.4 in both axes. The earlier runs kept
+# OrthographicView at zoom 0 and target (0, 0): one world unit was one pixel,
+# the whole 100K-polygon grid covered ~317 px of the viewport and each polygon
+# was below a pixel. Now the view centres on the grid and the zoom is the
+# floor, in half steps, of log2(viewport / grid extent), so the grid fills at
+# least ~70% of the shorter viewport side at every n (deck.gl zoom z draws 2^z
+# px per world unit). The viewport is the probe's: 1280 x 720
+# (measure_first_frame_playwright.mjs defaults, passed explicitly below).
+viewport_px <- c(width = 1280L, height = 720L)
+fit_view <- function(n) {
+  side <- ceiling(sqrt(n))
+  extent <- side + 1.2  # grid plus the polygon radius overhang on both sides
+  zoom <- floor(log2(min(viewport_px) / extent) * 2) / 2
+  list(side = side, extent = extent, zoom = zoom,
+       target = c((side - 1) / 2, (side - 1) / 2),
+       px_per_unit = 2^zoom)
+}
+
+make_spec <- function(data, view) list(
+  initialViewState = list(target = list(view$target[[1]], view$target[[2]], 0), zoom = view$zoom),
   views = list(list("@@type" = "OrthographicView", controller = TRUE, flipY = FALSE)),
   layers = list(list("@@type" = "GeoArrowPolygonLayer", id = "geom-polygons",
     data = data, geometryColumn = "geometry", filled = TRUE, stroked = TRUE,
@@ -93,6 +118,7 @@ adbc_bytes <- function(con, query) {
 methods <- c("query_direct_custom_decoder", "query_st_aswkb", "arrow_file_geoarrow",
              "geoparquet_file", "geoarrow_wkb", "geoarrow_polygon2d", "geoarrow_wkb_direct")
 run_one <- function(method, con, adbc, n, replicate, order) {
+  view <- fit_view(n)
   dir <- tempfile("package_geometry_"); dir.create(dir)
   on.exit(unlink(dir, recursive = TRUE))
   html <- file.path(dir, "widget.html")
@@ -105,7 +131,10 @@ run_one <- function(method, con, adbc, n, replicate, order) {
     replicate = replicate, method_order = order, query_or_export_ms = 0, transport_ms = 0,
     build_ms = NA_real_, save_ms = NA_real_, browser_first_frame_ms = NA_real_,
     total_ms = NA_real_, observed_rows = NA_real_, expected_rows = n,
-    detection = NA_character_, status = "failed", ok = FALSE, error = NA_character_)
+    detection = NA_character_, grid_side = view$side, view_zoom = view$zoom,
+    view_target_x = view$target[[1]], view_target_y = view$target[[2]], px_per_unit = view$px_per_unit,
+    html_bytes = NA_real_, opaque_pixels = NA_real_, central_opaque_pixels = NA_real_,
+    webgl_renderer = NA_character_, load_mode = NA_character_, status = "failed", ok = FALSE, error = NA_character_)
   tryCatch({
     if (startsWith(method, "query_")) {
       node <- list(type = "duckdb", query = query, format = "geoarrow")
@@ -130,17 +159,22 @@ run_one <- function(method, con, adbc, n, replicate, order) {
       if (startsWith(method, "geoarrow_")) {node$`__arrow_format` <- "stream"; node$`__geoarrow` <- TRUE}
     }
     # Every approach reuses con. Construction includes hydration where applicable.
-    built <- time_it(function() rDeckgl::deckgl(spec = make_spec(node), con = con))
+    built <- time_it(function() rDeckgl::deckgl(spec = make_spec(node, view), con = con))
     row$build_ms <- built$ms
     saved <- time_it(function() htmlwidgets::saveWidget(built$value, html, selfcontained = FALSE))
     file.copy(earcut_worker, file.path(dirname(html), "earcut-worker.min.js"), overwrite = TRUE)
     row$save_ms <- saved$ms
     row$html_bytes <- file.info(html)$size
     measured <- system2("node", c(shQuote(file.path(dirname(script), "measure_first_frame_playwright.mjs")),
-      "--html", shQuote(html), "--expected-rows", n, "--timeout-ms", timeout), stdout = TRUE, stderr = TRUE)
+      "--html", shQuote(html), "--expected-rows", n, "--timeout-ms", timeout,
+      "--width", viewport_px[["width"]], "--height", viewport_px[["height"]]), stdout = TRUE, stderr = TRUE)
     browser <- jsonlite::fromJSON(tail(measured, 1L))
     row$observed_rows <- browser$observed_rows %||% NA_real_
     row$detection <- browser$detection %||% NA_character_
+    row$opaque_pixels <- browser$opaque_pixels %||% NA_real_
+    row$central_opaque_pixels <- browser$central_opaque_pixels %||% NA_real_
+    row$webgl_renderer <- browser$webgl_renderer %||% NA_character_
+    row$load_mode <- browser$load_mode %||% NA_character_
     if (!isTRUE(browser$ok) || !identical(as.numeric(row$observed_rows), as.numeric(n))) {
       stop(paste(browser$error, paste(browser$console_errors, collapse = " | ")))
     }
@@ -156,14 +190,17 @@ all_rows <- list()
 for (n in sizes) {
   file <- tempfile(fileext = ".duckdb")
   con <- dbConnect(duckdb::duckdb(), dbdir = file)
+  if (!is.null(extension_directory_sql)) dbExecute(con, extension_directory_sql)
   dbExecute(con, "LOAD spatial")
   make_dataset(con, n)
   adb <- adbcdrivermanager::adbc_database_init(duckdb::duckdb_adbc(), path = file)
   adc <- adbcdrivermanager::adbc_connection_init(adb)
-  stmt <- adbcdrivermanager::adbc_statement_init(adc)
-  adbcdrivermanager::adbc_statement_set_sql_query(stmt, "LOAD spatial")
-  adbcdrivermanager::adbc_statement_execute_query(stmt)
-  adbcdrivermanager::adbc_statement_release(stmt)
+  for (sql in c(extension_directory_sql, "LOAD spatial")) {
+    stmt <- adbcdrivermanager::adbc_statement_init(adc)
+    adbcdrivermanager::adbc_statement_set_sql_query(stmt, sql)
+    adbcdrivermanager::adbc_statement_execute_query(stmt)
+    adbcdrivermanager::adbc_statement_release(stmt)
+  }
   for (replicate in 0:reps) {
     shift <- replicate %% length(methods)
     ordered <- methods[((seq_along(methods) + shift - 1L) %% length(methods)) + 1L]
@@ -196,6 +233,13 @@ summary <- raw %>% group_by(approach, n_polygons) %>% summarise(
     ci95_upper = mean_total_ms + qt(.975, pmax(1, n_ok - 1))*sd_total_ms/sqrt(n_ok))
 write_csv(summary, file.path(out, "geometry_summary.csv"))
 writeLines(capture.output(sessionInfo()), file.path(out, "session_info.txt"))
+views <- lapply(sizes, fit_view)
 write_run_manifest(out, status, basename(script), extra = list(replicates = reps, n_polygons = sizes,
   vertices = vertices, html_selfcontained = FALSE, warmup = "one full pass per size", order = "rotating",
-  endpoint = "live rows, valid geometry sample, drawn frame, nontransparent pixels, no fatal errors"))
+  endpoint = "live rows, valid geometry sample, drawn frame, nontransparent pixels, no fatal errors",
+  browser_viewport = paste(viewport_px, collapse = "x"),
+  view_fit = "OrthographicView target = grid centre ((side-1)/2, (side-1)/2), zoom = floor(2*log2(min(viewport)/(side+1.2)))/2, side = ceiling(sqrt(n))",
+  view_zoom = vapply(views, function(v) v$zoom, numeric(1)),
+  view_px_per_unit = vapply(views, function(v) v$px_per_unit, numeric(1)),
+  transport = "export bytes base64-inlined into the widget HTML (html_bytes); file transport not used in this stage",
+  duckdb_extension_directory = if (nzchar(duckdb_extension_dir)) duckdb_extension_dir else "default"))

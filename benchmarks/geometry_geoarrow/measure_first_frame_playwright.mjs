@@ -9,13 +9,17 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 import {installDeckProbe, waitForDeck} from "../lib/deck_render_probe.mjs";
+import {launchOptions, webglIdentity, extraChromiumArgs, installDirectoryRoute} from "../lib/browser_launch.mjs";
 
 function parseArgs(argv) {
+  // Default viewport is the one the point probes use (measure_render_v2.mjs),
+  // and the one benchmark_package_geometry.R fits its view to; pass --width /
+  // --height to override both together.
   const out = {
     html: null,
     timeoutMs: 30000,
     width: 1280,
-    height: 800
+    height: 720
   };
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -135,29 +139,29 @@ async function main() {
   const consoleErrors = [];
   try {
     const served = await tryStartStaticServer(path.dirname(htmlPath), path.basename(htmlPath));
-    const url = served?.url ?? pathToFileURL(htmlPath).href;
-    const loadMode = served?.mode ?? "file";
+    let url = served?.url ?? pathToFileURL(htmlPath).href;
+    let loadMode = served?.mode ?? "file";
     if (served?.server) {
       server = served.server;
     }
 
+    // Launch recipe shared with the point probes (lib/browser_launch.mjs).
     // BENCHMARK_OFFLINE=1 points the browser at a dead proxy, so any attempt to
     // reach the network fails exactly as it would on a machine with no
     // connection. Used to prove the measurement needs nothing but local files.
-    browser = await chromium.launch({
-      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-      headless: true,
-      args: process.env.BENCHMARK_OFFLINE === '1'
-        ? ['--proxy-server=127.0.0.1:9', '--proxy-bypass-list=127.0.0.1:0']
-        : []
-    });
-    const page = await browser.newPage({
-      viewport: {
-        width: Math.max(200, Number(args.width) || 1280),
-        height: Math.max(200, Number(args.height) || 800)
-      }
-    });
+    browser = await chromium.launch(launchOptions());
+    const viewport = {
+      width: Math.max(200, Number(args.width) || 1280),
+      height: Math.max(200, Number(args.height) || 720)
+    };
+    const page = await browser.newPage({ viewport });
     const assetRouting = await installBrowserAssets(page);
+    if (!server) {
+      // No listening socket available: same-origin http:// through request
+      // interception, recorded as load_mode "route" (not a publication mode).
+      // Registered after the asset router so it is matched first.
+      ({url, mode: loadMode} = await installDirectoryRoute(page, path.dirname(htmlPath), path.basename(htmlPath)));
+    }
     const blockedExternal = () => (assetRouting.missing || []).map(u => 'unpinned external request blocked: ' + u);
     if (process.env.BENCHMARK_RECORD_REQUESTS) {
       const sink = process.env.BENCHMARK_RECORD_REQUESTS;
@@ -189,6 +193,26 @@ async function main() {
     const expectedRows = expectedIndex >= 0 ? Number(process.argv[expectedIndex + 1]) : NaN;
     if (!Number.isInteger(expectedRows) || expectedRows < 1) throw new Error('--expected-rows must be a positive integer');
     const payload = await waitForDeck(page, expectedRows, timeout);
+    // After the endpoint, outside first_frame_ms: the WebGL device identity and
+    // an opaque-pixel count in the central 25% of the canvas. The probe's own
+    // endpoint samples the whole canvas; the central crop shows whether the
+    // scene actually fills the viewport rather than a corner of it.
+    const gl = await webglIdentity(page).catch(() => ({webgl_renderer: null, webgl_vendor: null}));
+    const central = await page.evaluate(() => {
+      const deck = window.__dbvizDeckProbe?.deck;
+      const canvas = deck?.canvas;
+      if (!canvas?.width || !canvas?.height) return null;
+      const w = Math.floor(canvas.width / 2), h = Math.floor(canvas.height / 2);
+      const sample = document.createElement('canvas');
+      sample.width = 128; sample.height = 128;
+      const ctx = sample.getContext('2d', {willReadFrequently: true});
+      deck.redraw(true);
+      ctx.drawImage(canvas, Math.floor(w / 2), Math.floor(h / 2), w, h, 0, 0, 128, 128);
+      const px = ctx.getImageData(0, 0, 128, 128).data;
+      let opaque = 0;
+      for (let i = 3; i < px.length; i += 4) if (px[i] > 0) opaque++;
+      return {opaque, sampled: px.length / 4, canvas_width: canvas.width, canvas_height: canvas.height};
+    }).catch(() => null);
     const fatalErrors = consoleErrors.filter(message => !/favicon|status of 404/.test(message));
     fatalErrors.push(...blockedExternal());
     const ok = payload.success && pageErrors.length === 0 && fatalErrors.length === 0;
@@ -199,6 +223,15 @@ async function main() {
       observed_rows: payload.rows ?? null,
       expected_rows: expectedRows,
       opaque_pixels: payload.opaque_pixels ?? null,
+      central_opaque_pixels: central?.opaque ?? null,
+      central_sampled_pixels: central?.sampled ?? null,
+      canvas_width: central?.canvas_width ?? null,
+      canvas_height: central?.canvas_height ?? null,
+      viewport_width: viewport.width,
+      viewport_height: viewport.height,
+      webgl_renderer: gl.webgl_renderer ?? null,
+      webgl_vendor: gl.webgl_vendor ?? null,
+      browser_extra_args: extraChromiumArgs().join(' '),
       load_mode: loadMode,
       nav_ms: payload.render_ms,
       page_errors: pageErrors.slice(0, 5),

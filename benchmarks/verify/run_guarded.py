@@ -23,10 +23,18 @@ class Usage(ctypes.Structure):
          'wired_size', 'resident_size', 'phys_footprint', 'start_time', 'exit_time')]
 
 
+# Membership comes from the memory stage's libproc enumeration: the child's
+# process group plus every descendant through the parent-pid tree. Playwright
+# starts Chromium in its own session, so a process-group-only view (the former
+# `ps -axo pid=,pgid=` scan) never saw the browser and the recorded
+# peak_group_footprint_bytes of the timing stages excluded it. No helper
+# process is spawned per sample.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'memory'))
+from memory_monitor import members as tree_members  # noqa: E402
+
+
 def members(group):
-    text = subprocess.check_output(['ps', '-axo', 'pid=,pgid='], text=True)
-    return [int(parts[0]) for line in text.splitlines()
-            if len(parts := line.split()) == 2 and int(parts[1]) == group]
+    return sorted(tree_members(group))
 
 
 def stop(child):
@@ -73,6 +81,7 @@ def main():
         started_utc=datetime.now(timezone.utc).isoformat(),
         r_gc_mem_grow=os.getenv('R_GC_MEM_GROW', 'default'),
         wall_limit_seconds=args.seconds, footprint_limit_bytes=int(args.memory_gib*1024**3),
+        enumeration='pgid+ppid-tree (memory_monitor.members)',
         monitor_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     record_path.write_text(json.dumps(record, indent=2)+'\n')
     start = time.monotonic()

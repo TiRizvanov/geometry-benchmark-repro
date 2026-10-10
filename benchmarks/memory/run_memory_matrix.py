@@ -30,12 +30,18 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 ALL_METHODS = ['ggplot2', 'plotly_webgl', 'rdeckgl_json', 'rdeckgl_arrow_file',
                'dbvisuals_arrow_file', 'rmosaic_native', 'rmosaic_native_copy']
+# r_peak_bytes / browser_peak_bytes / group_peak_bytes are the sampled per-class
+# peaks (lower bounds for short runs); r_peak_hwm_bytes is the kernel lifetime
+# maximum of the R process and browser_hwm_sum_bytes the sum of the browser
+# processes' lifetime maxima (an upper bound). See memory_monitor.py.
 FIELDS = ['method', 'n_points', 'replicate', 'method_order', 'ok', 'outcome', 'exit_code', 'export_method',
-          'r_peak_bytes', 'browser_peak_bytes', 'group_peak_bytes', 'monitor_samples',
+          'r_peak_bytes', 'browser_peak_bytes', 'group_peak_bytes', 'r_peak_hwm_bytes', 'browser_hwm_sum_bytes',
+          'monitor_samples', 'realised_interval_s',
           'build_ms', 'save_ms', 'render_ms', 'total_ms', 'rows', 'artifact', 'artifact_bytes',
           'data_files', 'data_file_bytes', 'rss_start_bytes', 'rss_after_build_bytes',
           'rss_after_save_bytes', 'rss_end_bytes', 'db_bytes', 'elapsed_s', 'sleep_seconds',
-          'slept_retries', 'load_avg_1m', 'raster_bins', 'duckdb_base_table_bytes', 'error']
+          'slept_retries', 'load_avg_1m', 'raster_bins', 'duckdb_base_table_bytes',
+          'ggplot_device', 'webgl_renderer', 'load_mode', 'error']
 
 
 def main():
@@ -53,7 +59,7 @@ def main():
     parser.add_argument('--slept-retries', type=int, default=3,
                         help='how often to redo an observation the system slept inside')
     parser.add_argument('--interval', type=float, default=0.05,
-                        help='footprint sampling interval in seconds (libproc enumeration costs about 1.4 ms)')
+                        help='footprint sampling interval in seconds (pgid/ppid-tree enumeration costs well under 1 ms)')
     args = parser.parse_args()
     sizes = [int(s) for s in args.sizes.split(',')]
     methods = [m for m in args.methods.split(',') if m]
@@ -120,7 +126,12 @@ def main():
             row = dict(method=method, n_points=n, replicate=rep, method_order=order, ok=ok,
                        outcome=monitor['outcome'], exit_code=monitor['exit_code'],
                        r_peak_bytes=monitor['peak_bytes']['r'], browser_peak_bytes=monitor['peak_bytes']['browser'],
-                       group_peak_bytes=monitor['peak_bytes']['group'], monitor_samples=monitor['samples'],
+                       group_peak_bytes=monitor['peak_bytes']['group'],
+                       r_peak_hwm_bytes=monitor.get('hwm_bytes', {}).get('r_peak_hwm_bytes'),
+                       browser_hwm_sum_bytes=monitor.get('hwm_bytes', {}).get('browser_hwm_sum_bytes'),
+                       monitor_samples=monitor['samples'],
+                       realised_interval_s=(round(monitor['realised_interval_s'], 4)
+                                            if monitor.get('realised_interval_s') is not None else None),
                        elapsed_s=round(monitor['elapsed_s'], 3),
                        sleep_seconds=round(monitor.get('sleep_seconds', 0.0), 1),
                        slept_retries=len(slept_attempts),
@@ -128,14 +139,17 @@ def main():
                        error=result.get('error') if result else 'no result.json (killed or crashed)')
             for key in ('raster_bins', 'duckdb_base_table_bytes', 'export_method', 'build_ms', 'save_ms', 'render_ms', 'total_ms', 'rows', 'artifact', 'artifact_bytes',
                         'data_files', 'data_file_bytes', 'rss_start_bytes', 'rss_after_build_bytes',
-                        'rss_after_save_bytes', 'rss_end_bytes', 'db_bytes'):
+                        'rss_after_save_bytes', 'rss_end_bytes', 'db_bytes', 'ggplot_device'):
                 row[key] = result.get(key)
+            row['webgl_renderer'] = (result.get('browser') or {}).get('webgl_renderer') if result else None
+            row['load_mode'] = (result.get('browser') or {}).get('load_mode') if result else None
             writer.writerow(row)
             handle.flush()
             records.append(dict(run=run_dir.name, monitor=monitor, result=result,
                                 slept_attempts_retained=slept_attempts))
             (out / 'runs.json').write_text(json.dumps(records, indent=2) + '\n')
             print(f'   -> ok={ok} outcome={monitor["outcome"]} r_peak={monitor["peak_bytes"]["r"]/1e9:.2f} GB '
+                  f'(hwm {(row["r_peak_hwm_bytes"] or 0)/1e9:.2f} GB) '
                   f'browser_peak={monitor["peak_bytes"]["browser"]/1e9:.2f} GB total={row["total_ms"]}', flush=True)
             # Large work directories (HTML exports, Arrow files) are not evidence; keep the JSON records.
             work = run_dir / 'work'
@@ -150,7 +164,9 @@ def main():
                     f'wall_seconds = {args.seconds}, browser = {json.dumps(args.browser)}, '
                     f'duckdb_memory_limit = {json.dumps(args.duckdb_memory_limit)}, '
                     f'sample_interval_s = {args.interval}, '
-                    f'metric = "peak phys_footprint per process class sampled every {args.interval} s"))']
+                    f'ggplot_device = "ragg::agg_png", '
+                    f'memory_hwm = "rusage_info_v4.ri_lifetime_max_phys_footprint per process (r_peak_hwm_bytes = max over R processes; browser_hwm_sum_bytes = sum over browser processes, upper bound)", '
+                    f'metric = "peak phys_footprint per process class sampled at {args.interval} s (realised period per run in realised_interval_s) plus kernel lifetime high-water marks"))']
     subprocess.run(manifest_cmd, cwd=REPO, check=True)
     print('done:', raw_path)
 

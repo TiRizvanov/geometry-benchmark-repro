@@ -26,14 +26,17 @@ sets before 2026-09-20 measured them. What the releases add:
   for WASM file transport.
 - dbVisuals 0.1.0.9003 (viewer bundle 0.2.10) is not on CRAN; it is installed
   from the local source checkout by `benchmarks/setup_dbvisuals_source.R`,
-  which records the SHA-256 of every source file in
+  which records the SHA-256 of every source file (DESCRIPTION, NAMESPACE, `R/`,
+  `inst/htmlwidgets/`) in
   `.benchmark-library/dbVisuals-source-identity.json`. `mosaic_gl(data_transport
   = "file", data_dir = )` streams `mgl_data(type = "duckdb", format = "arrow")`
   sources with the same ladder and the viewer binds `ScatterplotLayer` panels
   as binary attributes with linked selection as an alpha mask.
 
-Run manifests record package versions and available runtime/source identities;
-the CRAN installer separately verifies archive checksums. The publication runs
+Run manifests record package versions and available runtime/source identities
+(rDeckgl and rMosaic: `binding_md5` of the htmlwidgets binding, rMosaic also
+`bundle_md5` of its browser bundle; dbVisuals: viewer bundle and identity-file
+md5s); the CRAN installer separately verifies archive checksums. The publication runs
 use duckdb 1.5.1 (the renv lockfile). Earlier candidates (0.1.0.9003 through
 0.1.0.9005 run sets) use different runtime/methodology and must not be pooled
 with the current recipe.
@@ -112,20 +115,66 @@ owned process group's physical footprint and is not an OS-enforced quota):
 - `memory`: `benchmarks/memory/run_memory_matrix.py` prepares one DuckDB file
   per point count, then runs every workflow in a fresh R process under
   `memory_monitor.py`, which samples the R process and the browser (node plus
-  Chromium descendants) every 0.25 s and stops the run at 11 GiB or 600 s.
-  Guard-stopped runs are kept as failed observations of a limit.
-- `points_1m`, `points_5m`: `benchmark_figures.R` with fresh R processes per
-  size/replicate block. Backends now include `rdeckgl_arrow` and `dbvisuals`,
-  which read the block's table from a DuckDB file through a read-only
-  connection and export Arrow files beside the widget; every widget is loaded
-  over a local HTTP server (`measure_render_v2.mjs --serve`), the origin model
-  of RStudio's Viewer. The raw CSV records `export_method` per observation.
+  Chromium descendants, found through the parent-pid tree) at the driver's
+  `--interval 0.05` s and stops the run at 11 GiB or 600 s. Enumeration is
+  restricted to the guarded process group and its ppid tree, and the realised
+  period of every run is recorded (`realised_interval_s`; the 20 September set
+  walked the whole process table and realised 0.09-0.15 s). Two memory figures
+  are kept per run: the sampled per-class peaks (`r_peak_bytes`,
+  `browser_peak_bytes`, `group_peak_bytes`; lower bounds for short runs) and the
+  kernel high-water marks from `rusage_info_v4.ri_lifetime_max_phys_footprint`
+  (`r_peak_hwm_bytes`, the exact lifetime maximum of the R process, read once
+  more after it exits and before it is reaped; `browser_hwm_sum_bytes`, the sum
+  of the browser processes' lifetime maxima, an upper bound because the maxima
+  need not be simultaneous). Guard-stopped runs are kept as failed observations
+  of a limit.
+- `points_1m`, `points_5m`, `points_large`: `benchmark_figures.R` with fresh R
+  processes per size/replicate block. Backends include `rdeckgl_arrow` and
+  `dbvisuals`, which read the block's table from a DuckDB file through a
+  read-only connection and export Arrow files beside the widget; every widget
+  is loaded over a local HTTP server (`measure_render_v2.mjs --serve`), the
+  origin model of RStudio's Viewer. The raw CSV records `export_method` and the
+  browser's `webgl_renderer` per observation. `points_large` (10M, 20M) is in
+  the default stage list; `LARGE_CAPS=` overrides the memory-derived caps. The
+  1M stage grid is 1K, 5K, 10K, 50K, 75K, 100K, 150K, 250K, 350K, 500K, 1M so
+  the static/Arrow crossovers are located rather than bracketed.
+  One visible scene for every backend: the Playwright viewport is 1280x720, the
+  ggplot2 PNG is rasterised to 1280x720 px (1280/150 x 720/150 in at 150 dpi)
+  with `device = ragg::agg_png`, the dbVisuals and Mosaic panels are 1280x720,
+  rDeckgl fills the viewport, and every mark is 4 px in diameter (deck.gl
+  `getRadius = 2` px, plotly `size = 4`, Mosaic `r = 2`, ggplot2 `size = 0.9` mm,
+  which the manifest reports as the measured `point_diameter_px` from a ragg
+  capture device). The R-side DuckDB connection runs under
+  `SET memory_limit='2GB'` as in the memory stage (`duckdb_memory_limit` in the
+  manifest); DuckDB-WASM in the browser has no limit in either stage.
 - `geometry`: the seven rDeckgl polygon pathways (`benchmark_package_geometry.R`).
+  The OrthographicView is fitted to the polygon grid (target = grid centre,
+  zoom = floor, in half steps, of log2(min(viewport)/(side + 1.2)) with
+  side = ceiling(sqrt(n))), so the grid fills at least ~70% of the 1280x720
+  viewport at every n and the probe also reports opaque pixels in the central
+  quarter of the canvas (`central_opaque_pixels`). Export bytes are
+  base64-inlined into the widget HTML (`html_bytes`); this stage does not use
+  file transport. View parameters are recorded per observation and in the
+  manifest (`view_fit`, `view_zoom`).
 - `geometry_static`: `benchmark_static_geometry.R`, a ggplot2 `geom_polygon`
-  PNG baseline over byte-identical polygons.
+  PNG baseline over byte-identical polygons (`device = ragg::agg_png`, 8 x 6 in
+  at 150 dpi).
 - `payload`: R serialization sizes (`benchmark_package_payload.R`).
-- `points_large` (optional, run separately with `LARGE_CAPS=` naming only the
-  workflows that completed under the memory guard at those sizes).
+
+Every browser probe launches Chromium through `benchmarks/lib/browser_launch.mjs`
+and records the WebGL device it drew with (`WEBGL_debug_renderer_info`:
+`webgl_renderer` per observation, `browser_renderer` once per manifest), so a
+statement about hardware acceleration can be checked against the run.
+`BENCHMARK_CHROMIUM_ARGS` adds launch switches for restricted environments
+(smoke tests only); the manifest records them as `browser_extra_args` and the
+gate rejects a publication candidate that has any. Every browser observation
+also records `load_mode`: `http` is the local HTTP server; `route` means the
+server could not bind a socket and the widget directory was served through
+Playwright request interception on a synthetic same-origin `http://` host
+(smoke tests in a sandbox only; the gate requires `http` for publication).
+`DUCKDB_EXTENSION_DIRECTORY` optionally pins the DuckDB extension directory the
+geometry stages load `spatial` from (recorded as `duckdb_extension_directory`,
+`default` when unset).
 
 Keep the default R GC policy for every run (`unset R_GC_MEM_GROW`); the driver
 also disables renv's lock watchdog, a second R process no workflow owns.
@@ -137,9 +186,16 @@ python3 benchmarks/verify/check_package_run.py PATH_TO_OUTPUT_DIRECTORY
 ```
 
 The gate checks expected conditions and replicates, successful completion,
-observed row counts, nonnegative timings, stage sums and output checksums.
+observed row counts, nonnegative timings, stage sums and output checksums; for
+runs of the current harness also the recorded WebGL renderer, the ragg device,
+`r_peak_hwm_bytes >= r_peak_bytes` in every memory run, the geometry view
+parameters and a non-empty central canvas crop. Failed conditions in the
+isolated point stages are retained as failed rows (the parent no longer aborts
+on a failed child); the gate still rejects the run.
 Manifests also record the command, start/end time, hardware, R/Node/browser
-versions, package identity and benchmark source checksums. Code must not
+versions and WebGL renderer, package identity and benchmark source checksums
+(the `.R`, `.mjs`, `.py` and `.sh` files under `benchmarks/`, including the
+release driver). Code must not
 change during or between the publication runs. Git dirty state is disclosed;
 source checksums identify the uncommitted implementation actually exercised.
 

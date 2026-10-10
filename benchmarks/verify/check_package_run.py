@@ -23,6 +23,19 @@ def verify(root, publication=True):
         assert len(content) == item['bytes'], item['name'] + ' size mismatch'
     for field in ('started_utc', 'created_utc', 'hardware', 'packages', 'source_files', 'browser_version'):
         assert manifest.get(field), 'missing provenance: ' + field
+    # Runs from the harness that records the browser's WebGL identity (the
+    # shared launch helper is in their checksum set) must carry the identity,
+    # the graphics device and the high-water-mark memory fields; publication
+    # candidates may not have been measured with extra Chromium switches.
+    generation2 = 'benchmarks/lib/browser_launch.mjs' in manifest['source_files']
+    if generation2:
+        assert manifest.get('browser_renderer'), 'missing provenance: browser_renderer'
+        assert 'browser_extra_args' in manifest, 'missing provenance: browser_extra_args'
+        if publication:
+            assert not manifest['browser_extra_args'], 'publication candidate measured with extra Chromium switches: ' + manifest['browser_extra_args']
+        assert 'benchmarks/run_release_matrix.sh' in manifest['source_files'], 'driver script not in the checksum set'
+        assert manifest['packages'].get('rMosaic', {}).get('binding_md5') and manifest['packages'].get('rMosaic', {}).get('bundle_md5'), 'rMosaic JS not hashed'
+        assert manifest['packages'].get('ragg', {}).get('Version'), 'ragg version not recorded'
     # A run measured either a patched CRAN build, which names every patch its
     # tree carried, or a CRAN release, which carries no patch identity. The
     # patch files stay in the tree either way, so only the build says which.
@@ -41,6 +54,13 @@ def verify(root, publication=True):
             else 'geometry' if (root/'geometry_raw.csv').exists()
             else 'memory' if (root/'memory_raw.csv').exists()
             else 'payload' if (root/'payload_raw.csv').exists() else 'figures')
+    if generation2 and kind in ('figures', 'memory', 'geometry_static'):
+        assert manifest.get('ggplot_device') == 'ragg::agg_png', 'ggplot2 device not ragg::agg_png: ' + str(manifest.get('ggplot_device'))
+    if generation2 and kind == 'figures':
+        assert manifest.get('point_diameter_px') and manifest.get('canvas_px') == '1280x720', 'scene parameters not recorded'
+        assert manifest.get('duckdb_memory_limit'), 'timing-stage DuckDB memory_limit not recorded'
+    if generation2 and kind == 'geometry':
+        assert manifest.get('view_fit') and manifest.get('view_zoom'), 'geometry view parameters not recorded'
     assert sum(f['name'] == f'{kind}_raw.csv' for f in manifest['files']) == 1, 'raw CSV needs exactly one checksum entry'
     with (root/f'{kind}_raw.csv').open() as stream:
         rows = list(csv.DictReader(stream))
@@ -61,6 +81,24 @@ def verify(root, publication=True):
         assert row['ok'].lower() == 'true' or (kind == 'memory' and row.get('outcome') in limit_outcomes), \
             f'failed {key}: {row.get("error")}'
         grouped[(method,n)].append(row)
+        if generation2:
+            browser_row = (kind == 'geometry') or (kind == 'figures' and method != 'ggplot2') or \
+                          (kind == 'memory' and row['ok'].lower() == 'true' and row.get('render_ms') not in (None, ''))
+            if browser_row:
+                assert row.get('webgl_renderer'), f'WebGL renderer not recorded {key}'
+                # Widgets must have been loaded over the local HTTP server; the
+                # interception fallback (load_mode "route") is for smoke tests only.
+                assert row.get('load_mode'), f'load mode not recorded {key}'
+                if publication:
+                    assert row['load_mode'] == 'http', f'widget not loaded over local HTTP ({row["load_mode"]}) {key}'
+            if kind == 'memory':
+                hwm_r = float(row['r_peak_hwm_bytes']); hwm_b = float(row['browser_hwm_sum_bytes'])
+                assert hwm_r >= float(row['r_peak_bytes']) > 0, f'R high-water mark below sampled peak {key}'
+                assert hwm_b >= float(row['browser_peak_bytes']), f'browser high-water mark below sampled peak {key}'
+                assert float(row['realised_interval_s']) > 0, f'realised sampling period missing {key}'
+            if kind == 'geometry':
+                assert float(row['central_opaque_pixels']) > 0, f'central crop of the canvas is empty {key}'
+                assert row.get('view_zoom') not in (None, ''), f'view zoom not recorded {key}'
         if kind not in ('payload', 'memory'):
             phases = (['query_or_export_ms','transport_ms','build_ms','save_ms','browser_first_frame_ms'] if kind == 'geometry'
                       else ['query_or_export_ms','build_ms','save_ms'] if kind == 'geometry_static'
@@ -81,13 +119,16 @@ def verify(root, publication=True):
         expected_shards = {(n, r) for n in sizes for r in range(1, reps+1)}
         assert len(shards) == len(expected_shards), 'incomplete isolated run'
         assert {(s['n_points'], s['replicate']) for s in shards} == expected_shards
+        failed_shards = [s for s in shards if s.get('failed') or not s.get('manifest')]
+        assert not failed_shards, f'{len(failed_shards)} isolated child(ren) failed (retained as failed observations)'
         pids = [s['manifest']['r_pid'] for s in shards]
         assert len(set(pids)) == len(pids) and manifest['r_pid'] not in pids, 'reused R process'
         for s in shards:
             m = s['manifest']
             assert m['replicate_id'] == str(s['replicate']) and m['n_points'] == str(s['n_points'])
             for field in ('source_files', 'packages', 'r_gc_mem_grow', 'r_version',
-                          'node_version', 'playwright_version', 'browser_version', 'hardware'):
+                          'node_version', 'playwright_version', 'browser_version', 'hardware') + \
+                         (('browser_renderer', 'browser_extra_args') if generation2 else ()):
                 assert m[field] == manifest[field], 'isolated runtime mismatch: ' + field
     if kind == 'geometry':
         methods = ['deckgl_'+m for m in ('query_direct_custom_decoder','query_st_aswkb','arrow_file_geoarrow','geoparquet_file','geoarrow_wkb','geoarrow_polygon2d','geoarrow_wkb_direct')]

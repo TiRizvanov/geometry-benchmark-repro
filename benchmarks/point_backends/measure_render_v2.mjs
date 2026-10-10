@@ -22,7 +22,8 @@
  * Usage:
  *   node measure_render_v2.mjs <html_file> [max_wait_ms] [expected_rows]
  *
- * Outputs JSON: { render_ms, success, method, observed_rows, expected_rows, opaque, sampled }
+ * Outputs JSON: { render_ms, success, method, observed_rows, expected_rows, opaque, sampled,
+ *                 webgl_renderer, webgl_vendor, browser_extra_args }
  */
 
 import { chromium } from "playwright";
@@ -32,6 +33,7 @@ import { resolve, dirname, basename, extname, sep } from "path";
 import { createServer } from "http";
 import { readFile, realpath } from "fs/promises";
 import {installDeckProbe, waitForDeck} from "../lib/deck_render_probe.mjs";
+import {launchOptions, webglIdentity, extraChromiumArgs, installDirectoryRoute} from "../lib/browser_launch.mjs";
 
 const positional = process.argv.slice(2).filter(a => !a.startsWith("--"));
 const flags = new Set(process.argv.slice(2).filter(a => a.startsWith("--")));
@@ -65,24 +67,31 @@ async function serveDirectory(root) {
       res.end(bytes);
     } catch { res.writeHead(404); res.end(); }
   });
-  await new Promise(done => server.listen(0, '127.0.0.1', done));
-  return server;
+  // A bind failure (EPERM in a restricted sandbox) resolves to null; the caller
+  // falls back to request interception and records load_mode = "route".
+  const bound = await new Promise(done => {
+    server.once('error', () => done(false));
+    server.listen(0, '127.0.0.1', () => done(true));
+  });
+  return bound ? server : null;
 }
 
 async function measureRender() {
   const server = serve ? await serveDirectory(dirname(absPath)) : null;
-  const url = server ? `http://127.0.0.1:${server.address().port}/${encodeURIComponent(basename(absPath))}` : `file://${absPath}`;
+  let url = server ? `http://127.0.0.1:${server.address().port}/${encodeURIComponent(basename(absPath))}` : `file://${absPath}`;
+  let loadMode = server ? 'http' : 'file';
+  // Launch recipe shared with the other probes (lib/browser_launch.mjs):
   // BENCHMARK_OFFLINE=1 points the browser at a dead proxy, so any attempt to
   // reach the network fails as it would with no connection at all.
-  const browser = await chromium.launch({
-    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-    headless: true,
-    args: process.env.BENCHMARK_OFFLINE === '1'
-      ? ['--proxy-server=127.0.0.1:9', '--proxy-bypass-list=127.0.0.1:0']
-      : []
-  });
+  const browser = await chromium.launch(launchOptions());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     const assetRouting = await installBrowserAssets(page);
+    // Registered after the asset router so it is matched first (Playwright
+    // consults routes in reverse registration order).
+    if (serve && !server) {
+      ({url} = await installDirectoryRoute(page, dirname(absPath), basename(absPath)));
+      loadMode = 'route';
+    }
     const blockedExternal = () => (assetRouting.missing || []).map(u => 'unpinned external request blocked: ' + u);
     if (process.env.BENCHMARK_RECORD_REQUESTS) {
       const sink = process.env.BENCHMARK_RECORD_REQUESTS;
@@ -105,11 +114,14 @@ async function measureRender() {
   const isDeck = await page.evaluate(() => Boolean(document.querySelector('.deckgl.html-widget') || document.querySelector('.mosaic_gl.html-widget')));
   if (isDeck) {
     const measured = await waitForDeck(page, expectedRows, maxWaitMs);
+    // Read after the endpoint so the identity query is outside render_ms.
+    const gl = await webglIdentity(page).catch(() => ({webgl_renderer: null, webgl_vendor: null}));
     consoleErrors.push(...blockedExternal());
     const success = measured.success && consoleErrors.length === 0;
     console.log(JSON.stringify({...measured, success, render_ms: success ? measured.render_ms : null,
       method: 'deckgl_semantic_frame', observed_rows: measured.rows ?? null,
-      expected_rows: expectedRows, console_errors: consoleErrors, served: Boolean(server)}));
+      expected_rows: expectedRows, console_errors: consoleErrors, served: Boolean(server), load_mode: loadMode,
+      ...gl, browser_extra_args: extraChromiumArgs().join(' ')}));
     await browser.close();
     if (server) server.close();
     return;
@@ -270,6 +282,8 @@ async function measureRender() {
     { maxWaitMs, stableFrames: STABLE_FRAMES, expectedRows, minOpaque: MIN_OPAQUE }
   );
 
+  // Read after the endpoint so the identity query is outside render_ms.
+  const gl = await webglIdentity(page).catch(() => ({webgl_renderer: null, webgl_vendor: null}));
   await browser.close();
   if (server) server.close();
 
@@ -278,6 +292,8 @@ async function measureRender() {
     result.success = false; result.render_ms = null;
   }
   result.served = Boolean(server);
+  result.load_mode = loadMode;
+  Object.assign(result, gl, {browser_extra_args: extraChromiumArgs().join(' ')});
   console.log(JSON.stringify(result));
 }
 

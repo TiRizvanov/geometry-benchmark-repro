@@ -1,5 +1,29 @@
 # Benchmark Measurement-Validity Audit
 
+## Harness changes after the pre-rerun audit — 9 October 2026
+
+The read-only audit of run set `outputs_package_release_9010_20260920`
+(paper repository, `audit_report.md`) listed harness weaknesses B1-B6 and a
+provenance item A13. The harness now addresses them; every item below takes
+effect in the next full seven-stage run set and does not alter any archived
+result.
+
+| Item | Finding | Change (file) | Status |
+|---|---|---|---|
+| B1 | ggplot2 baseline rasterised with the default device; ragg not installed, device not recorded | ragg (with systemfonts, textshaping) in `renv.lock`; `device = ragg::agg_png` in `benchmark_figures.R`, `memory/measure_workflow.R`, `benchmark_static_geometry.R`; `ggplot_device`, `ragg` version in every manifest | addressed in next run set |
+| B2 | geometry stage drew a sub-pixel scene (zoom 0, target 0,0) | view fitted to the polygon grid in `benchmark_package_geometry.R`; view parameters per row and in the manifest; probe reports `central_opaque_pixels`. Transport unchanged (base64-inlined; `html_bytes` recorded and stated) | addressed in next run set |
+| B3 | memory peaks of fast workflows were sampled lower bounds (realised period 0.09-0.15 s) | `memory_monitor.py`: `rusage_info_v4.ri_lifetime_max_phys_footprint` per process per pass (`r_peak_hwm_bytes`, `browser_hwm_sum_bytes`), final read of the exited R process before reaping, enumeration restricted to the pgid/ppid tree, `realised_interval_s` recorded | addressed in next run set |
+| B4 | Mosaic timing rows measured through inline JSON transport | unchanged by decision: rows stay as the historical default transport and the text states that `saveWidget()` JSON serialisation dominates the raster number | not changed (documented) |
+| B5 | scene parameters differed (dot 1.8 vs 4 px; 1200x900 / 1280x720 / 800x600 canvases) | `benchmark_figures.R`, `measure_workflow.R`: 1280x720 for every backend, 4 px marks, ggplot2 dot measured on a ragg capture device and written to the manifest (`point_diameter_px`) | addressed in next run set |
+| B6 | DuckDB `memory_limit` only in the memory stage | `SET memory_limit='2GB'` on the timing-stage connection, recorded as `duckdb_memory_limit` | addressed in next run set |
+| A13 | WebGL renderer never recorded | `lib/browser_launch.mjs` shared launch; `webgl_renderer` per browser observation, `browser_renderer` once per manifest (all stages incl. memory) | addressed in next run set |
+| C | hash gaps: rMosaic JS, dbVisuals NAMESPACE, driver script; stage aborted on a failed observation; timing guard saw no browser | `run_manifest.R` hashes rMosaic `mosaic.js` + bundle and includes `run_release_matrix.sh`; `setup_dbvisuals_source.R` hashes NAMESPACE (identity md5 5017c848 -> 02809380, installed package unchanged, verified against tag 623041f2); isolated point loop records failed conditions and continues; `run_guarded.py` enumerates the ppid tree | addressed in next run set |
+| A14 | crossovers bracketed, not located | sizes 75K, 150K, 350K added to the 1M stage | addressed in next run set |
+
+`check_package_run.py` enforces the new fields for runs whose checksum set
+contains `benchmarks/lib/browser_launch.mjs` and rejects a publication candidate
+measured with extra Chromium switches (`BENCHMARK_CHROMIUM_ARGS`).
+
 ## Current status — 25 September 2026
 
 The audit below concerns historical revision `463a290`, not 22 unresolved

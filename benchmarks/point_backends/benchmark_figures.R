@@ -21,7 +21,7 @@ suppressPackageStartupMessages({
   library(ggplot2)
 })
 
-required_pkgs <- c("readr", "tibble", "scales", "htmlwidgets", "jsonlite")
+required_pkgs <- c("readr", "tibble", "scales", "htmlwidgets", "jsonlite", "ragg")
 missing <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing) > 0L) stop("Missing: ", paste(missing, collapse = ", "))
 
@@ -67,6 +67,20 @@ stopifnot(replicates >= 1L, all(replicate_ids %in% seq_len(replicates)),
 # One resolution for the whole sweep. It used to drop to 72 dpi above 500K points,
 # about 4.3x fewer pixels, exactly at the crossover the manuscript cites (NEW-05).
 ggplot_dpi     <- as.numeric(pa("dpi", "150"))
+# One visible scene for every backend: the Playwright viewport is 1280x720
+# (measure_render_v2.mjs), so the ggplot2 PNG is rasterised to the same pixel
+# count (1280/150 x 720/150 in at 150 dpi) and the dbVisuals and Mosaic panels
+# are sized to it; rDeckgl fills the viewport through browser.fill. Marks are
+# 4 px in diameter everywhere: deck.gl getRadius 2 px, plotly marker size 4,
+# Mosaic r = 2, and ggplot2 `size` (mm) calibrated so the drawn dot spans 4 px
+# at 150 dpi (measured below with ragg::agg_capture and written to the manifest).
+canvas_px <- c(width = 1280L, height = 720L)
+ggplot_point_size <- 0.9
+# ggplot2 rasterises through ragg (the documented fast raster device for large
+# point layers); the earlier runs used whatever grDevices::png() resolved to.
+ggplot_device <- "ragg::agg_png"
+# DuckDB on the R side runs under the same memory_limit as the memory stage.
+duckdb_memory_limit <- pa("duckdb-memory-limit", "2GB")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 # Playwright script
@@ -132,7 +146,7 @@ backends$ggplot2 <- list(
   build   = function(df) {
     rows <- fetch_points()
     p <- ggplot2::ggplot(rows, ggplot2::aes(x = x, y = y)) +
-      ggplot2::geom_point(colour = point_colour, size = 0.3, alpha = 0.7, stroke = 0) +
+      ggplot2::geom_point(colour = point_colour, size = ggplot_point_size, alpha = 0.7, stroke = 0) +
       ggplot2::theme_void()
     list(type = "ggplot", obj = p)
   }
@@ -183,7 +197,7 @@ if (has_pkg("rMosaic")) {
           x = "x", y = "y",
           r = 2
         )),
-        width = 800, height = 600
+        width = canvas_px[["width"]], height = canvas_px[["height"]]
       )
       list(type = "htmlwidget", obj = rMosaic::mosaic(
         spec = spec,
@@ -213,8 +227,8 @@ if (has_pkg("rMosaic")) {
           ),
           list(select = "panZoom", x = "$xs", y = "$ys")
         ),
-        width       = 800,
-        height      = 600,
+        width       = canvas_px[["width"]],
+        height      = canvas_px[["height"]],
         colorScale  = "sqrt",
         colorScheme = "viridis"
       )
@@ -288,7 +302,7 @@ if (has_pkg("dbVisuals")) {
         data = list(points = dbVisuals::mgl_data(type = "duckdb",
           query = point_query, format = "arrow")),
         hconcat = list(dbVisuals::mgl_deckgl(
-          id = "main", width = 800, height = 600, tools = character(0),
+          id = "main", width = canvas_px[["width"]], height = canvas_px[["height"]], tools = character(0),
           initialViewState = deck_view_state,
           layers = list(list(
             "@@type" = "ScatterplotLayer", id = "points", data = "points",
@@ -328,6 +342,7 @@ open_block_db <- function(df, active) {
   DBI::dbExecute(writer, "CHECKPOINT")
   DBI::dbDisconnect(writer, shutdown = TRUE)
   block_env$con <- DBI::dbConnect(duckdb::duckdb(), dbdir = path, read_only = TRUE)
+  if (nzchar(duckdb_memory_limit)) DBI::dbExecute(block_env$con, sprintf("SET memory_limit='%s'", duckdb_memory_limit))
   path
 }
 close_block_db <- function(path) {
@@ -367,7 +382,9 @@ measure_ggplot <- function(widget, n) {
   tmp_png <- tempfile(fileext = ".png")
   t0 <- proc.time()
   suppressMessages(ggplot2::ggsave(
-    tmp_png, plot = widget$obj, width = 8, height = 6, dpi = ggplot_dpi
+    tmp_png, plot = widget$obj, device = ragg::agg_png,
+    width = canvas_px[["width"]] / ggplot_dpi, height = canvas_px[["height"]] / ggplot_dpi,
+    units = "in", dpi = ggplot_dpi
   ))
   render_ms <- (proc.time() - t0)[["elapsed"]] * 1000
   payload_bytes <- file.info(tmp_png)$size
@@ -429,6 +446,8 @@ measure_browser <- function(widget, html_path, expected_rows) {
   res$payload_bytes <- payload_bytes
   res$payload_artifact <- "html"
   res$observed_rows <- res$observed_rows %||% NA_real_
+  res$webgl_renderer <- res$webgl_renderer %||% NA_character_
+  res$load_mode <- res$load_mode %||% NA_character_
   if (!isTRUE(res$success)) {
     res$error <- paste(c(
       sprintf("detector: %s (rows %s of %s)", res$method %||% "unknown",
@@ -444,6 +463,28 @@ measure_browser <- function(widget, html_path, expected_rows) {
 raw_path <- file.path(out_dir, "figures_raw.csv")
 header_written <- FALSE
 all_results <- list()
+
+active_backends <- function(n) {
+  names(backends)[vapply(backends, function(b) {
+    n <= b$max_n && (!nzchar(figure_filter) || figure_filter %in% b$figures)
+  }, logical(1))]
+}
+# A planned condition that produced no measurement is still an observation
+# (POINT-06): one failed row per active backend, never a missing row.
+failed_block <- function(n, rep_id, msg) {
+  active <- active_backends(n)
+  if (!length(active)) return(NULL)
+  tibble::tibble(
+    method = active, n_points = n, replicate = rep_id, method_order = seq_along(active),
+    load_avg_1m = NA_real_, export_method = NA_character_,
+    build_ms = NA_real_, save_ms = NA_real_, render_ms = NA_real_,
+    total_ms = NA_real_, total_phases = NA_character_,
+    payload_bytes = NA_real_, payload_artifact = NA_character_,
+    observed_rows = NA_real_, expected_rows = n, webgl_renderer = NA_character_, load_mode = NA_character_,
+    sleep_seconds = NA_real_, slept_retries = NA_integer_,
+    status = "failed", ok = FALSE, error = msg
+  )
+}
 
 if (isolate_replicates) {
   # Fresh R state per size/replicate prevents earlier cases' allocator history
@@ -469,13 +510,33 @@ if (isolate_replicates) {
     code <- system2(file.path(R.home("bin"), "Rscript"), shQuote(command),
                     stdout = log, stderr = log)
     cat(readLines(log, warn = FALSE), sep = "\n")
-    if (code != 0L) stop("Isolated replicate failed: ", child_out, "; see ", log)
     manifest_path <- file.path(child_out, "manifest.json")
+    if (code != 0L || !file.exists(manifest_path) || !file.exists(file.path(child_out, "figures_raw.csv"))) {
+      # The stage used to abort here, so a promoted figures_raw.csv could never
+      # show a failed condition. Record the failure for every active backend and
+      # go on; the result gate (check_package_run.py) still rejects the run.
+      msg <- sprintf("isolated child exited with status %d (see %s)", code, basename(log))
+      cat("  CHILD FAIL:", msg, "\n")
+      block_df <- failed_block(n, rep_id, msg)
+      if (!is.null(block_df)) {
+        all_results[[length(all_results) + 1L]] <- block_df
+        readr::write_csv(block_df, raw_path, append = header_written, col_names = !header_written)
+        header_written <- TRUE
+      }
+      shards[[length(shards) + 1L]] <- list(n_points = n, replicate = rep_id, failed = TRUE,
+        child_exit_code = code, manifest_md5 = NA_character_, manifest = NULL)
+      jsonlite::write_json(shards, file.path(out_dir, "figures_shards.json"),
+                          auto_unbox = TRUE, pretty = TRUE, null = "null")
+      next
+    }
     m <- jsonlite::fromJSON(manifest_path, simplifyVector = FALSE)
+    # Integrity conditions (same sources, GC policy, runtime) remain hard stops:
+    # a block measured by a different harness is not a failed observation.
     stopifnot(identical(m$source_files, as.list(RUN_SOURCE_SUMS)),
       identical(m$r_gc_mem_grow, RUN_GC_MEM_GROW),
       identical(m$replicate_id, as.character(rep_id)))
-    identity <- m[c("packages", "r_version", "node_version", "playwright_version", "browser_version", "hardware")]
+    identity <- m[c("packages", "r_version", "node_version", "playwright_version", "browser_version",
+                    "browser_renderer", "browser_extra_args", "hardware")]
     if (is.null(runtime)) runtime <- identity else stopifnot(identical(runtime, identity))
     for (entry in m$files) {
       file <- file.path(child_out, entry$name)
@@ -483,20 +544,21 @@ if (isolate_replicates) {
                 file.info(file)$size == entry$bytes)
     }
     block_df <- readr::read_csv(file.path(child_out, "figures_raw.csv"), show_col_types = FALSE)
-    stopifnot(all(block_df$replicate == rep_id), all(block_df$n_points == n), all(block_df$ok))
+    stopifnot(all(block_df$replicate == rep_id), all(block_df$n_points == n))
+    if (!all(block_df$ok)) {
+      cat(sprintf("  %d failed observation(s) retained for n=%d rep=%d\n", sum(!block_df$ok), n, rep_id))
+    }
     all_results[[length(all_results) + 1L]] <- block_df
     readr::write_csv(block_df, raw_path, append = header_written, col_names = !header_written)
     header_written <- TRUE
-    shards[[length(shards) + 1L]] <- list(n_points = n, replicate = rep_id,
+    shards[[length(shards) + 1L]] <- list(n_points = n, replicate = rep_id, failed = FALSE,
       manifest_md5 = unname(tools::md5sum(manifest_path)), manifest = m)
     jsonlite::write_json(shards, file.path(out_dir, "figures_shards.json"),
-                        auto_unbox = TRUE, pretty = TRUE)
+                        auto_unbox = TRUE, pretty = TRUE, null = "null")
   }
 } else {
 for (n in all_n) {
-  active <- names(backends)[vapply(backends, function(b) {
-    n <= b$max_n && (!nzchar(figure_filter) || figure_filter %in% b$figures)
-  }, logical(1))]
+  active <- active_backends(n)
   if (length(active) == 0L) next
 
   fail_count  <- setNames(rep(0L, length(active)), active)
@@ -541,6 +603,7 @@ for (n in all_n) {
           total_ms = NA_real_, total_phases = NA_character_,
           payload_bytes = NA_real_, payload_artifact = NA_character_,
           observed_rows = NA_real_, expected_rows = n,
+          webgl_renderer = NA_character_, load_mode = NA_character_,
           status = "skipped", ok = FALSE,
           error = "skipped after repeated failures at this n"
         )
@@ -594,6 +657,7 @@ for (n in all_n) {
           total_ms = NA_real_, total_phases = NA_character_,
           payload_bytes = NA_real_, payload_artifact = NA_character_,
           observed_rows = NA_real_, expected_rows = n,
+          webgl_renderer = NA_character_, load_mode = NA_character_,
           sleep_seconds = NA_real_, slept_retries = NA_integer_,
           status = "failed", ok = FALSE, error = build_res$err
         )
@@ -661,6 +725,8 @@ for (n in all_n) {
         payload_artifact = meas$payload_artifact %||% NA_character_,
         observed_rows = as.numeric(meas$observed_rows %||% NA_real_),
         expected_rows = n,
+        webgl_renderer = as.character(meas$webgl_renderer %||% NA_character_),
+        load_mode = as.character(meas$load_mode %||% NA_character_),
         sleep_seconds = round(measurement_sleep, 1), slept_retries = slept_attempts,
         status = if (ok) "ok" else if (measurement_sleep > sleep_tolerance) "slept" else "failed", ok = ok,
         error = if (ok) NA_character_ else if (measurement_sleep > sleep_tolerance)
@@ -723,6 +789,30 @@ cat("Summary:", file.path(out_dir, "figures_summary.csv"), "\n\n")
 print(summary_df %>% select(method, n_points, n_planned, n_ok, n_failed, n_skipped,
                             mean_total_ms, median_total_ms, iqr_total_ms), n = 60)
 
+# Drawn diameter of one ggplot2 point at the run's size and dpi, measured on a
+# ragg capture device (non-transparent pixel extent), so the manifest states the
+# scene that was rasterised rather than a nominal size. Outside every timing.
+measure_ggplot_point_px <- function() {
+  cap <- tryCatch(ragg::agg_capture(width = 64, height = 64, units = "px", res = ggplot_dpi, background = "white"),
+                  error = function(e) NULL)
+  if (is.null(cap)) return(NA_real_)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  tryCatch({
+    print(ggplot2::ggplot(data.frame(x = 0, y = 0), ggplot2::aes(x, y)) +
+      ggplot2::geom_point(colour = point_colour, size = ggplot_point_size, alpha = 1, stroke = 0) +
+      ggplot2::theme_void() + ggplot2::coord_cartesian(xlim = c(-1, 1), ylim = c(-1, 1), expand = FALSE))
+    # cap() returns a matrix of colour names / hex strings; any non-white pixel
+    # is part of the dot (0.9 mm at 150 dpi measured 4 px on this rule, ragg 1.5.0).
+    px <- cap(native = FALSE)
+    drawn <- !(toupper(px) %in% c("WHITE", "TRANSPARENT", "#FFFFFF", "#FFFFFFFF"))
+    dim(drawn) <- dim(px)
+    rows <- which(apply(drawn, 1, any)); cols <- which(apply(drawn, 2, any))
+    if (!length(rows)) return(NA_real_)
+    max(diff(range(rows)), diff(range(cols))) + 1
+  }, error = function(e) NA_real_)
+}
+ggplot_point_px <- measure_ggplot_point_px()
+
 write_run_manifest(
   out_dir, run_status, "benchmark_figures.R",
   extra = list(replicates = replicates, n_points = all_n,
@@ -733,5 +823,15 @@ write_run_manifest(
                deck_view_state = "OrthographicView zoom 6 target 0,0,0",
                replicate_id = replicate_id, r_pid = Sys.getpid(),
                figure = if (nzchar(figure_filter)) figure_filter else "all",
-               ggplot_dpi = ggplot_dpi, html_selfcontained = html_selfcontained)
+               ggplot_dpi = ggplot_dpi, html_selfcontained = html_selfcontained,
+               ggplot_device = ggplot_device,
+               ragg_version = as.character(utils::packageVersion("ragg")),
+               ragg_loaded = isNamespaceLoaded("ragg"),
+               canvas_px = paste(canvas_px, collapse = "x"),
+               browser_viewport = "1280x720",
+               ggplot_point_size_mm = ggplot_point_size,
+               point_diameter_px = c(sprintf("ggplot2:%s(measured)", format(ggplot_point_px)),
+                                     "plotly_svg:4", "plotly_webgl:4", "mosaic_svg:4", "mosaic_raster:2px-bins",
+                                     "rdeckgl:4", "rdeckgl_arrow:4", "dbvisuals:4"),
+               duckdb_memory_limit = duckdb_memory_limit)
 )

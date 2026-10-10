@@ -3,9 +3,12 @@
 # wrapped in the external deadline/footprint guard; nothing else should run on
 # the machine while this script is active. Usage:
 #   caffeinate -dims ./benchmarks/run_release_matrix.sh <tag> [stage ...]
-# Stages (default: all in this order): memory points_1m points_5m geometry
-# geometry_static payload. A stage whose output directory already exists is
-# skipped, so the script can be resumed after an interruption.
+# Stages (default: all in this order): memory points_1m points_5m points_large
+# geometry geometry_static payload. A stage whose output directory already
+# exists is skipped, so the script can be resumed after an interruption.
+# Browser launches honour BENCHMARK_OFFLINE=1 and BENCHMARK_CHROMIUM_ARGS (see
+# benchmarks/lib/browser_launch.mjs); both are recorded in every manifest and a
+# publication candidate must record no extra Chromium switches.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH=/usr/sbin:/sbin:$PATH
@@ -67,9 +70,11 @@ for stage in "${stages[@]}"; do
     points_1m)
       # plotly SVG runs the whole 1K-1M range here rather than stopping at its
       # 50K default, so the paper shows how SVG scales; a pilot took 13 s at 1M,
-      # well inside the 120 s per-measurement deadline.
+      # well inside the 120 s per-measurement deadline. 75K, 150K and 350K sit
+      # between the former grid points so the static/Arrow crossovers are located
+      # rather than bracketed.
       guarded 1m 5400 Rscript benchmarks/point_backends/benchmark_figures.R \
-        --n=1000,5000,10000,50000,100000,250000,500000,1000000 --replicates=5 --selfcontained=false \
+        --n=1000,5000,10000,50000,75000,100000,150000,250000,350000,500000,1000000 --replicates=5 --selfcontained=false \
         --isolate-replicates=true --caps="$(memory_caps),plotly_svg:1000000" --status=publication_candidate \
         --out="benchmarks/point_backends/${tag}_1m" ;;
     points_5m)

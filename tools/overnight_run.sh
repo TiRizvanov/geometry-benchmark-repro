@@ -71,41 +71,57 @@ if (( quiet < 5 )); then
 fi
 say "machine quiet (load $(load_now))"
 
-# 5. Preflight: one tiny run of each stage type with the browser cut off from
-#    the network, so a missing local asset fails here in two minutes instead of
-#    silently invalidating hours of observations.
+# 5. Preflight: one tiny run of every stage type the matrix contains, with the
+#    browser cut off from the network, so a missing local asset or R package
+#    fails here in two minutes instead of hours into the run.
 say "preflight: checking the measurement needs no network"
-rm -rf benchmarks/geometry_geoarrow/${tag}_preflight benchmarks/point_backends/${tag}_preflight \
-       benchmarks/point_backends/${tag}_preflight_shards
-if ! BENCHMARK_OFFLINE=1 Rscript benchmarks/geometry_geoarrow/benchmark_package_geometry.R \
-      --sizes=500 --replicates=3 --status=smoke \
-      --out=benchmarks/geometry_geoarrow/${tag}_preflight >> "$log" 2>&1; then
-  say "ABORT: the geometry stage failed with the network blocked."
-  exit 1
-fi
-# The geometry harness exits 0 even when individual observations fail, so the
-# observations themselves are checked, not just the exit code.
-if ! python3 - "benchmarks/geometry_geoarrow/${tag}_preflight/geometry_raw.csv" <<'PY' >> "$log" 2>&1
+pre_dirs=(benchmarks/geometry_geoarrow/${tag}_preflight benchmarks/geometry_geoarrow/${tag}_preflight_static
+          benchmarks/point_backends/${tag}_preflight benchmarks/point_backends/${tag}_preflight_shards
+          benchmarks/point_backends/${tag}_preflight_payload benchmarks/memory/${tag}_preflight
+          benchmarks/memory/${tag}_preflight_db benchmarks/memory/${tag}_preflight_runs)
+rm -rf $pre_dirs
+# A harness can exit 0 while individual observations fail, so the observations
+# themselves are checked, not just the exit code.
+rows_ok() {
+  python3 - "$1" <<'PY' >> "$log" 2>&1
 import csv, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
-bad = [r for r in rows if r['ok'].upper() != 'TRUE']
-print(f"geometry preflight: {len(rows)} observations, {len(bad)} failed")
+bad = [r for r in rows if r['ok'].strip().upper() != 'TRUE']
+print(f"preflight {sys.argv[1]}: {len(rows)} observations, {len(bad)} failed")
 for r in bad[:3]:
-    print("  ", r['approach'], (r['error'] or '')[:160])
+    print("  ", r.get('approach') or r.get('method'), (r.get('error') or '')[:160])
 sys.exit(1 if bad or not rows else 0)
 PY
-then
-  say "ABORT: geometry observations failed with the network blocked (see the log above)."
-  exit 1
-fi
-if ! BENCHMARK_OFFLINE=1 Rscript benchmarks/point_backends/benchmark_figures.R \
-      --n=1000 --replicates=2 --selfcontained=false --isolate-replicates=true \
-      --status=smoke --out=benchmarks/point_backends/${tag}_preflight >> "$log" 2>&1; then
-  say "ABORT: the point stage failed with the network blocked. Every backend must render offline."
-  exit 1
-fi
-rm -rf benchmarks/geometry_geoarrow/${tag}_preflight benchmarks/point_backends/${tag}_preflight \
-       benchmarks/point_backends/${tag}_preflight_shards
+}
+preflight() {
+  local name=$1 csv=$2; shift 2
+  if ! BENCHMARK_OFFLINE=1 "$@" >> "$log" 2>&1; then
+    say "ABORT: the $name stage failed in the preflight; the cause is at the end of $log"
+    exit 1
+  fi
+  if ! rows_ok "$csv"; then
+    say "ABORT: $name observations failed in the preflight; see the end of $log"
+    exit 1
+  fi
+}
+preflight geometry benchmarks/geometry_geoarrow/${tag}_preflight/geometry_raw.csv \
+  Rscript benchmarks/geometry_geoarrow/benchmark_package_geometry.R \
+  --n=500 --replicates=3 --status=smoke --out=benchmarks/geometry_geoarrow/${tag}_preflight
+preflight geometry_static benchmarks/geometry_geoarrow/${tag}_preflight_static/geometry_static_raw.csv \
+  Rscript benchmarks/geometry_geoarrow/benchmark_static_geometry.R \
+  --n=500 --replicates=2 --status=smoke --out=benchmarks/geometry_geoarrow/${tag}_preflight_static
+preflight point benchmarks/point_backends/${tag}_preflight/figures_raw.csv \
+  Rscript benchmarks/point_backends/benchmark_figures.R \
+  --n=1000 --replicates=2 --selfcontained=false --isolate-replicates=true \
+  --status=smoke --out=benchmarks/point_backends/${tag}_preflight
+preflight payload benchmarks/point_backends/${tag}_preflight_payload/payload_raw.csv \
+  Rscript benchmarks/point_backends/benchmark_package_payload.R \
+  --n=1000 --replicates=1 --status=smoke --out=benchmarks/point_backends/${tag}_preflight_payload
+preflight memory benchmarks/memory/${tag}_preflight/memory_raw.csv \
+  python3 benchmarks/memory/run_memory_matrix.py --out benchmarks/memory/${tag}_preflight \
+  --db-dir benchmarks/memory/${tag}_preflight_db --sizes 10000 --replicates 1 --memory-gib 11 \
+  --seconds 300 --browser true --interval 0.05 --status smoke
+rm -rf $pre_dirs
 say "preflight passed: every asset the browser needs is local"
 
 # 6. The run itself. caffeinate keeps the machine awake; the stages are serial.

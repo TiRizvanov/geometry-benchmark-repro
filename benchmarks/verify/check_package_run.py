@@ -93,8 +93,15 @@ def verify(root, publication=True):
                     assert row['load_mode'] == 'http', f'widget not loaded over local HTTP ({row["load_mode"]}) {key}'
             if kind == 'memory':
                 hwm_r = float(row['r_peak_hwm_bytes']); hwm_b = float(row['browser_hwm_sum_bytes'])
-                assert hwm_r >= float(row['r_peak_bytes']) > 0, f'R high-water mark below sampled peak {key}'
-                assert hwm_b >= float(row['browser_peak_bytes']), f'browser high-water mark below sampled peak {key}'
+                assert hwm_r > 0 and float(row['r_peak_bytes']) > 0, f'memory footprint missing {key}'
+                if row['ok'].lower() == 'true':
+                    # Completed runs: the kernel high-water mark is read from the
+                    # exited process after its last sample, so it can never be
+                    # below the sampled peak. A guard-killed run is not a
+                    # measurement; its process may be reaped before the final
+                    # read, so its HWM is only required to be present.
+                    assert hwm_r >= float(row['r_peak_bytes']), f'R high-water mark below sampled peak {key}'
+                    assert hwm_b >= float(row['browser_peak_bytes']), f'browser high-water mark below sampled peak {key}'
                 assert float(row['realised_interval_s']) > 0, f'realised sampling period missing {key}'
             if kind == 'geometry':
                 assert float(row['central_opaque_pixels']) > 0, f'central crop of the canvas is empty {key}'

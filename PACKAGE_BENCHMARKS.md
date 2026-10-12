@@ -91,6 +91,15 @@ reproduce the 20 September run set. Its `mosaic_gl()` widget is the measured
 `dbvisuals` series, not SQLRooms Canvas. Set `DBVISUALS_SOURCE` to that checkout's
 `r-package` directory. The repository remains private pending author approval.
 
+Run sets from October 2026 on use dbVisuals 0.1.0.9005 (viewer bundle 0.2.12,
+branch `fix/linked-map-mask-2026-10`, to be tagged before the run). It sends a
+linked selection to a scatter panel as one byte per row computed by
+DuckDB-WASM, where 0.1.0.9003 fetched every selected key and tested each row
+against a set of strings; with 0.1.0.9003 the linked histogram waited behind
+that work (1.4–2.9 s at 20,000 points in the WSL smoke test, against 50–100 ms
+without the map). Note that the default branch, `main`, no longer contains
+`mosaic_gl()`; install from the tag.
+
 Use Linux-native R, Node and Chromium for WSL2 correctness checks. Optional
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` overrides the pinned default browser;
 the Chromium 149 local checks are not publication timings (Chromium 136).

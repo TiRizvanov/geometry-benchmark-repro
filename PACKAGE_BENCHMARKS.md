@@ -7,7 +7,9 @@ exit successfully and the result gate must accept the full planned grid. Keep
 incomplete attempts separate.
 
 These experiments measure R package workflows, not RStudio, the SQLRooms Canvas
-application, steady-state interaction FPS, or intrinsic format superiority.
+application, steady-state pan/zoom FPS, or intrinsic format superiority. Since
+October 2026 they also time linked selection (brush to linked-view update) and
+include vitessceR, the R widget of Vitessce, as an external startup comparator.
 Setup installs rDeckgl 0.2.0 and rMosaic 0.2.0 from CRAN
 (`benchmarks/setup_cran_packages.R`, pinned by tarball checksum). The patch
 recipes `setup_rdeckgl_patch.R` and `setup_rmosaic_patch.R` build the same
@@ -68,8 +70,9 @@ npm ci
 npx playwright install chromium
 python3 tools/fetch_browser_assets.py
 Rscript benchmarks/setup_cran_packages.R
-export DBVISUALS_SOURCE=/absolute/path/to/dbVisuals2/r-package
+export DBVISUALS_SOURCE=/absolute/path/to/dbVisuals/r-package
 Rscript benchmarks/setup_dbvisuals_source.R
+Rscript benchmarks/setup_vitessce_source.R
 Rscript benchmarks/verify/test_manifest.R
 python3 benchmarks/verify/test_browser_assets.py
 python3 benchmarks/verify/test_mosaic_identity.py
@@ -95,6 +98,24 @@ The full guarded timing/memory matrix remains macOS-specific.
 
 Asset setup verifies pinned hashes, including the GeoArrow 0.3.0 worker and
 license; corrupted cached bytes fail without changing `browser_assets.lock`.
+
+vitessceR is GitHub-only. `setup_vitessce_source.R` installs it at a pinned
+commit, verified by a digest of its sources, together with the CRAN and
+Bioconductor imports `renv.lock` does not carry, and records the identity in
+`.benchmark-library/vitessceR-source-identity.json`. The widget loads Vitessce
+3.4.6, React and an import-map shim from unpkg.com and esm.sh at runtime; those
+files are pinned in `browser_assets.lock`, and the two bare-package URLs that
+redirect are listed in `browser_redirects.lock` (served as a module that
+re-exports the pinned target, because a fulfilled redirect would leave the
+routed set). The pins were made once, online, with
+`node tools/pin_browser_assets.mjs <vitessce widget.html>`; the tool never
+rewrites an existing pin, and `fetch_browser_assets.py` verifies them as usual.
+Vitessce logs one SVG layout message on every page it draws; the startup probe
+records it as `ignored_console_errors` on vitessceR pages only.
+
+Linux smoke tests (WSL) of the vitessceR and linked-selection paths passed on
+12 October 2026 with Chromium headless shell 1228 and SwiftShader; those
+timings are not publication numbers.
 Preserve historical source/evidence bytes and manifests. `.gitattributes`
 prevents conversion in fresh checkouts but does not repair existing CRLF changes.
 
@@ -160,6 +181,23 @@ owned process group's physical footprint and is not an OS-enforced quota):
   PNG baseline over byte-identical polygons (`device = ragg::agg_png`, 8 x 6 in
   at 150 dpi).
 - `payload`: R serialization sizes (`benchmark_package_payload.R`).
+- `linked_selection`: `benchmarks/linked_selection/benchmark_linked_selection.R`.
+  One scene for every workflow: a histogram of x with an interval brush, a
+  histogram of y filtered by it and, for dbVisuals and the Shiny baseline, a
+  map of every point. Workflows: `dbvisuals` (`mosaic_gl()`, DuckDB-WASM),
+  `rmosaic_wasm`, `rmosaic_native` (Shiny app, R DuckDB on a writable copy of
+  the file, since Mosaic's crossfilter index creates tables) and
+  `shiny_ggplot` (server re-aggregates and redraws PNGs; capped at 5M).
+  `measure_linked_selection.mjs` drags 8 brushes per page and reports, per
+  brush, the time from the last pointer move to the first frame showing the
+  final linked state (decided after 1.5 s of quiet). Each count is checked
+  against DuckDB using the page's own selection predicate (the Mosaic in
+  rMosaic selects whole bins under an interval brush; the one in dbVisuals
+  selects the raw interval). The first brush per page also builds Mosaic's
+  index and is reported separately.
+- vitessceR runs inside the point stages as backend `vitessce`; its cap is
+  `VITESSCE_CAP` (default 5,000,000; Vitessce parses its CSV as one string,
+  which V8 limits to about 512 MB).
 
 Every browser probe launches Chromium through `benchmarks/lib/browser_launch.mjs`
 and records the WebGL device it drew with (`WEBGL_debug_renderer_info`:

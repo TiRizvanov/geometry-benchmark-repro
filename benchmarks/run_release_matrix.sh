@@ -4,7 +4,7 @@
 # the machine while this script is active. Usage:
 #   caffeinate -dims ./benchmarks/run_release_matrix.sh <tag> [stage ...]
 # Stages (default: all in this order): memory points_1m points_5m points_large
-# geometry geometry_static payload. A stage whose output directory already
+# geometry geometry_static payload linked_selection. A stage whose output directory already
 # exists is skipped, so the script can be resumed after an interruption.
 # Browser launches honour BENCHMARK_OFFLINE=1 and BENCHMARK_CHROMIUM_ARGS (see
 # benchmarks/lib/browser_launch.mjs); both are recorded in every manifest and a
@@ -18,7 +18,7 @@ export RENV_WATCHDOG_ENABLED=FALSE
 tag=${1:?tag, e.g. outputs_package_release_9006_20260915}
 shift
 stages=("$@")
-if (( ${#stages} == 0 )); then stages=(memory points_1m points_5m points_large geometry geometry_static payload); fi
+if (( ${#stages} == 0 )); then stages=(memory points_1m points_5m points_large geometry geometry_static payload linked_selection); fi
 # Timing caps follow the memory matrix: a workflow is timed at a size only if
 # it completed that size (and every smaller one) under the guard in every
 # replicate. Method names map from the memory harness to the timing backends.
@@ -42,7 +42,11 @@ for method, backend in names.items():
 print(','.join(caps))
 PY
 }
-memory_caps() { caps_from_memory "benchmarks/memory/$tag/memory_raw.csv"; }
+# vitessceR is not in the memory matrix: its cap is a declared experimental
+# choice. Vitessce parses its CSV input as one JavaScript string, which V8 caps
+# near 512 MB (about 10 million rows of this table), so the default is 5M; a
+# one-replicate pilot may justify VITESSCE_CAP=10000000.
+memory_caps() { echo "$(caps_from_memory "benchmarks/memory/$tag/memory_raw.csv"),vitessce:${VITESSCE_CAP:-5000000}"; }
 guard=outputs/package_${tag#outputs_package_}
 mkdir -p "$guard"
 log="$guard/driver.log"
@@ -97,6 +101,15 @@ for stage in "${stages[@]}"; do
     payload)
       guarded payload 3600 Rscript benchmarks/point_backends/benchmark_package_payload.R \
         --status=publication_candidate --out="benchmarks/point_backends/${tag}_payload" ;;
+    linked_selection)
+      # Brush-to-linked-view latency for dbVisuals, rMosaic (R and WASM DuckDB)
+      # and a Shiny + ggplot2 baseline; caps are the driver's defaults
+      # (the baseline redraws every point per brush and stops at 5M).
+      # LINKED_CAPS (e.g. dbvisuals:5000000) lowers a workflow's planned upper
+      # bound; the manifest records the caps the run used.
+      guarded linked_selection 14400 Rscript benchmarks/linked_selection/benchmark_linked_selection.R \
+        --n=100000,1000000,5000000,20000000 --replicates=3 --brushes=8 ${LINKED_CAPS:+--caps=$LINKED_CAPS} \
+        --status=publication_candidate --out="benchmarks/linked_selection/$tag" ;;
     *) say "unknown stage $stage"; exit 2 ;;
   esac
 done

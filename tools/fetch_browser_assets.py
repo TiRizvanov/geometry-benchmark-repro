@@ -27,7 +27,11 @@ def main():
     lock = ROOT / "benchmarks/lib/browser_assets.lock"
     for line in lock.read_text().splitlines():
         digest, url = line.split()
+        # Same rule as vendorName() in benchmarks/lib/browser_assets.mjs; query
+        # strings are kept because esm.sh serves different builds per query.
         name = url.replace("https://", "").replace("/", "_").replace("@", "_")
+        for ch in "?&=":
+            name = name.replace(ch, "~")
         fetch(ROOT / "vendor/browser-assets" / name, url, digest)
     # Same worker as the publication manifests: MD5 d0edab7b919e56d1545f7eac6384b9d4.
     vendor = ROOT / "benchmarks/lib/vendor"

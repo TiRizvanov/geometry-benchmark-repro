@@ -21,7 +21,8 @@ RUN_SOURCE_PATHS <- RUN_SOURCE_PATHS[!grepl("/outputs[^/]*/", RUN_SOURCE_PATHS)]
 # scripts. Only benchmarks/lib/vendor is included: the .js under
 # benchmarks/verify are captured widget exports, not harness inputs.
 RUN_VENDOR_PATHS <- c(list.files("benchmarks/lib/vendor", full.names = TRUE),
-                      "benchmarks/lib/browser_assets.lock")
+                      "benchmarks/lib/browser_assets.lock",
+                      "benchmarks/lib/browser_redirects.lock")
 RUN_VENDOR_PATHS <- RUN_VENDOR_PATHS[file.exists(RUN_VENDOR_PATHS)]
 # browser_assets.mjs is already covered by RUN_SOURCE_PATHS; a duplicate entry
 # makes the isolated-replicate identity comparison fail on an equal tree.
@@ -134,7 +135,7 @@ write_run_manifest <- function(out_dir, status, script, extra = list()) {
   manifest$browser_webgl_version <- browser_identity$browser_webgl_version %||% NA_character_
   manifest$browser_extra_args <- browser_identity$browser_extra_args %||% ""
   manifest$browser_offline <- isTRUE(browser_identity$browser_offline)
-  packages <- intersect(c("rDeckgl", "rMosaic", "dbVisuals", "htmlwidgets", "duckdb", "arrow", "nanoarrow", "adbcdrivermanager", "ggplot2", "plotly", "ragg", "systemfonts", "textshaping"), rownames(installed.packages()))
+  packages <- intersect(c("rDeckgl", "rMosaic", "dbVisuals", "vitessceR", "htmlwidgets", "duckdb", "arrow", "nanoarrow", "adbcdrivermanager", "ggplot2", "plotly", "ragg", "systemfonts", "textshaping", "shiny"), rownames(installed.packages()))
   manifest$packages <- setNames(lapply(packages, function(p) {
     d <- packageDescription(p)
     info <- as.list(d[intersect(c("Version", "Repository", "RemoteSha", "BenchmarkPatch", "BenchmarkExportPatch", "BenchmarkRowsPatch", "BenchmarkTransportPatch", "BenchmarkConPatch"), names(d))])
@@ -145,6 +146,16 @@ write_run_manifest <- function(out_dir, status, script, extra = list()) {
       # notice a rebuilt bundle.
       info$binding_md5 <- unname(tools::md5sum(system.file("htmlwidgets/mosaic.js", package = p)))
       info$bundle_md5 <- unname(tools::md5sum(system.file("htmlwidgets/lib/mosaic-bundle.js", package = p)))
+    }
+    if (p == "vitessceR") {
+      # GitHub-only; benchmarks/setup_vitessce_source.R pins it by content.
+      identity_file <- file.path(dirname(find.package(p)), "vitessceR-source-identity.json")
+      if (file.exists(identity_file)) {
+        vid <- jsonlite::fromJSON(identity_file)
+        info$content_sha256 <- vid$content_sha256
+        info$vitessce_js_default <- vid$vitessce_js_default
+        info$source_identity_md5 <- unname(tools::md5sum(identity_file))
+      }
     }
     if (p == "dbVisuals") {
       info$bundle_md5 <- unname(tools::md5sum(system.file("htmlwidgets/lib/mosaic_gl/mosaic_gl-bundle.js", package = p)))

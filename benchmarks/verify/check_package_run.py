@@ -50,6 +50,8 @@ def verify(root, publication=True):
         else:
             assert identity['Repository'] == 'CRAN', package + ': a runtime without patch identity must be the CRAN release'
             assert re.fullmatch(r'\d+\.\d+(\.\d+)?', identity['Version']), package + ': ' + identity['Version'] + ' is not a released version'
+    if (root/'linked_selection_raw.csv').exists():
+        return verify_linked_selection(root, manifest, publication)
     kind = ('geometry_static' if (root/'geometry_static_raw.csv').exists()
             else 'geometry' if (root/'geometry_raw.csv').exists()
             else 'memory' if (root/'memory_raw.csv').exists()
@@ -114,7 +116,7 @@ def verify(root, publication=True):
             assert all(math.isfinite(float(row[p])) and float(row[p]) >= 0 for p in phases), f'invalid phase timing {key}'
             assert math.isclose(total, float(row['total_ms']), abs_tol=0.01), f'phase mismatch {key}'
             assert total > 0 and math.isfinite(total)
-            if kind in ('geometry','geometry_static') or method in ('rdeckgl','rdeckgl_arrow','dbvisuals','mosaic_svg','plotly_svg','plotly_webgl'):
+            if kind in ('geometry','geometry_static') or method in ('rdeckgl','rdeckgl_arrow','dbvisuals','mosaic_svg','plotly_svg','plotly_webgl','vitessce'):
                 assert float(row['observed_rows']) == n, f'row mismatch {key}'
     size_field = 'n_polygons' if kind in ('geometry', 'geometry_static') else 'n_points'
     # R writes large sizes in scientific notation into the manifest.
@@ -152,7 +154,7 @@ def verify(root, publication=True):
             # Newer runs record every backend's planned upper bound themselves.
             caps = {k: int(v) for k, v in (pair.split(':') for pair in manifest['backend_caps'].split(','))}
         if manifest.get('figure') == 'gpu':
-            gpu = ('ggplot2','plotly_webgl','rdeckgl','rdeckgl_arrow','dbvisuals')
+            gpu = ('ggplot2','plotly_webgl','rdeckgl','rdeckgl_arrow','dbvisuals','vitessce')
             caps = {k:v for k,v in caps.items() if k in gpu}
     planned = {(m,n,r) for m,cap in caps.items() for n in sizes if n <= cap for r in range(1,reps+1)}
     assert seen == planned, f'grid mismatch: {len(planned-seen)} missing, {len(seen-planned)} extra'
@@ -168,6 +170,52 @@ def verify(root, publication=True):
     result = dict(path=str(root),kind=kind,rows=len(rows),conditions=len(grouped),replicates=reps,
                   failures=0,over_2x_spread=spread)
     return result
+
+
+# Linked-selection stage (benchmarks/linked_selection): one row per workflow,
+# size, replicate, brush and endpoint. Every planned brush must have settled,
+# within the deadline, on a linked view whose count matches an independent
+# DuckDB count of the page's selection (Mosaic histograms within the recorded
+# one-pixel edge bound, maps and the Shiny baseline exactly).
+LINKED_MAPS = ('dbvisuals', 'shiny_ggplot')
+
+
+def verify_linked_selection(root, manifest, publication):
+    assert sum(f['name'] == 'linked_selection_raw.csv' for f in manifest['files']) == 1, 'raw CSV needs exactly one checksum entry'
+    assert manifest.get('browser_renderer'), 'missing provenance: browser_renderer'
+    if publication:
+        assert not manifest.get('browser_extra_args'), 'publication candidate measured with extra Chromium switches'
+    for field in ('brushes', 'workflow_caps', 'quiet_ms', 'count_check'):
+        assert manifest.get(field), 'missing provenance: ' + field
+    with (root/'linked_selection_raw.csv').open() as stream:
+        rows = list(csv.DictReader(stream))
+    sizes = [int(float(v.strip())) for v in manifest['n_points'].split(',')]
+    reps = int(manifest['replicates'])
+    brushes = int(manifest['brushes'])
+    caps = {k: int(float(v)) for k, v in (pair.split(':') for pair in manifest['workflow_caps'].split(','))}
+    workflows = [w.strip() for w in manifest['workflows'].split(',')]
+    planned = {(w, n, r, b, e) for w in workflows for n in sizes if n <= caps[w] for r in range(1, reps+1)
+               for b in range(1, brushes+1) for e in (('hist', 'map') if w in LINKED_MAPS else ('hist',))}
+    seen = set()
+    grouped = defaultdict(list)
+    for row in rows:
+        assert row['endpoint'] not in ('', 'NA'), f"workflow without measured brushes: {row['workflow']} n={row['n_points']} rep={row['replicate']}: {row.get('error')}"
+        key = (row['workflow'], int(float(row['n_points'])), int(row['replicate']), int(row['brush']), row['endpoint'])
+        assert key not in seen, f'duplicate {key}'
+        seen.add(key)
+        assert row['ok'].lower() == 'true', f"failed {key}: {row.get('error')}"
+        latency = float(row['latency_ms'])
+        assert math.isfinite(latency) and latency > 0, f'invalid latency {key}'
+        observed, expected, tolerance = float(row['observed']), float(row['expected']), float(row['tolerance'])
+        exact = row['endpoint'] == 'map' or row['workflow'] == 'shiny_ggplot'
+        assert abs(observed - expected) <= (0 if exact else tolerance), f'count mismatch {key}: {observed} vs {expected} (bound {tolerance})'
+        assert row.get('webgl_renderer'), f'WebGL renderer not recorded {key}'
+        if publication:
+            assert row.get('load_mode') == 'http', f'not loaded over local HTTP {key}'
+        grouped[key[:2] + (row['endpoint'],)].append(latency)
+    assert seen == planned, f'grid mismatch: {len(planned-seen)} missing, {len(seen-planned)} extra'
+    return dict(path=str(root), kind='linked_selection', rows=len(rows), conditions=len(grouped),
+                replicates=reps, brushes=brushes, failures=0)
 
 
 if __name__ == '__main__':

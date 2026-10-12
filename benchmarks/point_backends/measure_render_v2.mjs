@@ -10,6 +10,8 @@
  *   - Mosaic Raster: SVG <image> element with a non-empty href
  *   - plotly WebGL:  canvas with opaque pixels in the centre
  *   - ggplot2 img:   <img> element (static PNG)
+ *   - vitessceR:     the scatterplot header reports the expected observation
+ *                    count and its canvas has opaque pixels in the centre
  *
  * The canvas rule reads alpha. An empty WebGL canvas reads back as transparent
  * black (0,0,0,0), and an RGB-only "non-white" test scores that maximally — a
@@ -103,12 +105,31 @@ async function measureRender() {
       });
     }
 
+  const isVitessce = fsSync.readFileSync(absPath, 'utf8').includes('vitessceR');
+  // Vitessce 3.4.6 logs one SVG layout error on every page it draws (a view
+  // measured before layout); it does not affect the drawn points. Only that
+  // message, and only on vitessceR pages, is set aside, and it is reported.
+  const BENIGN = isVitessce ? [/^Error: <svg> attribute (height|width): Expected length, "NaN"\.$/] : [];
   const consoleErrors = [];
+  const ignoredErrors = [];
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() !== "error") return;
+    (BENIGN.some(re => re.test(msg.text())) ? ignoredErrors : consoleErrors).push(msg.text());
   });
   page.on("pageerror", (err) => consoleErrors.push(String(err)));
   await page.addInitScript(installDeckProbe);
+  // Vitessce draws through deck.gl without preserveDrawingBuffer, so a canvas
+  // read outside its own frame comes back cleared. Only vitessceR pages get
+  // the buffer kept; every other backend is unchanged.
+  if (isVitessce) {
+    await page.addInitScript(() => {
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        if (/webgl/.test(type)) attrs = {...(attrs || {}), preserveDrawingBuffer: true};
+        return getContext.call(this, type, attrs);
+      };
+    });
+  }
 
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: maxWaitMs });
   const isDeck = await page.evaluate(() => Boolean(document.querySelector('.deckgl.html-widget') || document.querySelector('.mosaic_gl.html-widget')));
@@ -145,8 +166,8 @@ async function measureRender() {
       };
 
       // Alpha-aware sampling of the same 200x200 centre crop as before.
-      const samplePixels = () => {
-        const canvas = document.querySelector("canvas");
+      const samplePixels = (target) => {
+        const canvas = target || document.querySelector("canvas");
         if (!canvas || !canvas.width || !canvas.height) return null;
         try {
           const tmp = document.createElement("canvas");
@@ -213,7 +234,27 @@ async function measureRender() {
 
       // A row count is the strongest endpoint available; pixels are the fallback
       // for backends that expose none (plotly WebGL).
+      // Vitessce's scatterplot header reads "<n> cells" (comma-grouped) once the
+      // embedding is loaded; -1 marks a Vitessce page whose count is not shown yet.
+      const vitessceRows = () => {
+        if (!document.querySelector('.vitessceR')) return null;
+        for (const el of document.querySelectorAll('.vitessceR *')) {
+          if (el.children.length) continue;
+          const m = (el.textContent || '').match(/^\s*([\d,]+)\s+cells?\s*$/);
+          if (m) return Number(m[1].replace(/,/g, ''));
+        }
+        return -1;
+      };
+      const largestCanvas = () => [...document.querySelectorAll('canvas')]
+        .sort((a, b) => b.width * b.height - a.width * a.height)[0];
+
       const detectContent = () => {
+        const vrows = vitessceRows();
+        if (vrows !== null) {
+          if (vrows !== expectedRows) return null;
+          const px = samplePixels(largestCanvas());
+          return px && px.opaque > minOpaque ? { method: 'vitessce_scatterplot', rows: vrows } : null;
+        }
         const rows = deckRows();
         if (rows !== null) {
           const enough = expectedRows > 0 ? rows >= expectedRows : rows > 0;
@@ -291,6 +332,7 @@ async function measureRender() {
     result.console_errors = consoleErrors.slice(0, 5);
     result.success = false; result.render_ms = null;
   }
+  if (ignoredErrors.length) result.ignored_console_errors = [...new Set(ignoredErrors)];
   result.served = Boolean(server);
   result.load_mode = loadMode;
   Object.assign(result, gl, {browser_extra_args: extraChromiumArgs().join(' ')});

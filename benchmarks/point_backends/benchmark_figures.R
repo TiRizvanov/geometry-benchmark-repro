@@ -106,7 +106,7 @@ backends <- list()
 # Every backend reads the block's table from the same read-only DuckDB file,
 # so the timed construction phase starts from identical inputs (REVIEW-01).
 db_backends <- c("ggplot2", "plotly_svg", "plotly_webgl", "mosaic_svg", "mosaic_raster",
-                 "rdeckgl", "rdeckgl_arrow", "dbvisuals")
+                 "rdeckgl", "rdeckgl_arrow", "dbvisuals", "vitessce")
 # One constant point colour and two columns (x, y) for every backend; earlier
 # runs coloured the static paths by an eight-level cluster column (REVIEW-02).
 point_colour <- "#4B8BBE"
@@ -208,7 +208,10 @@ if (has_pkg("rMosaic")) {
   )
 }
 
-# Mosaic Raster — max 500K, spec from dynamic-rendering vignette
+# Mosaic Raster — max 500K, spec from dynamic-rendering vignette. The table is a
+# SQL string on the block's connection with file transport (rMosaic 0.2.0): DuckDB
+# exports it and DuckDB-WASM registers the file, so rows are not serialised as
+# JSON inside saveWidget(), the historical transport the earlier runs measured.
 if (has_pkg("rMosaic")) {
   backends$mosaic_raster <- list(
     max_n   = 500000L,
@@ -234,8 +237,9 @@ if (has_pkg("rMosaic")) {
       )
       list(type = "htmlwidget", obj = rMosaic::mosaic(
         spec = spec,
-        data = list(points = fetch_points()),
-        backend = "wasm"
+        data = list(points = point_query),
+        backend = "wasm", con = block_env$con,
+        data_transport = "file", data_dir = block_env$export_dir
       ))
     }
   )
@@ -319,6 +323,39 @@ if (has_pkg("dbVisuals")) {
   )
 }
 
+# vitessceR (Vitessce's R htmlwidget; GitHub only, installed at a pinned commit by
+# benchmarks/setup_vitessce_source.R). Vitessce's R API reads its inputs from
+# files, so DuckDB writes the two coordinate columns and a row index as the
+# obsEmbedding CSV the scatterplot view loads (rows never pass through R), and
+# the widget points at it by relative URL, like the Arrow files above. The
+# widget fetches Vitessce, React and an import-map shim from unpkg/esm.sh at
+# runtime; the probe serves pinned copies (benchmarks/lib/browser_assets.lock),
+# so no network time is measured. Marks: the scatterplot's default radius
+# rule, recorded in the manifest rather than forced to 4 px.
+if (has_pkg("vitessceR")) {
+  backends$vitessce <- list(
+    max_n   = 20000000L,
+    figures = c("gpu"),
+    build   = function(df) {
+      csv <- file.path(block_env$export_dir, "points.csv")
+      DBI::dbExecute(block_env$con, sprintf(
+        "COPY (SELECT rowid::VARCHAR AS id, x, y FROM points) TO '%s' (HEADER, DELIMITER ',')",
+        gsub("'", "''", csv, fixed = TRUE)))
+      vc <- vitessceR::VitessceConfig$new(schema_version = "1.0.16", name = "bench")
+      ds <- vc$add_dataset("points")$add_object(vitessceR::CsvWrapper$new(
+        csv_url = "points.csv", data_type = "obsEmbedding",
+        options = list(obsIndex = "id", obsEmbedding = c("x", "y")),
+        coordination_values = list(obsType = "cell", embeddingType = "bench")
+      ))
+      scatter <- vc$add_view(ds, vitessceR::Component$SCATTERPLOT, mapping = "bench")
+      vc$layout(scatter)
+      list(type = "htmlwidget", obj = vitessceR::vitessce_widget(
+        vc, theme = "light", serve = FALSE, base_url = ".",
+        width = canvas_px[["width"]], height = canvas_px[["height"]]))
+    }
+  )
+}
+
 if (nzchar(cap_override)) {
   for (pair in strsplit(cap_override, ",", fixed = TRUE)[[1]]) {
     parts <- strsplit(pair, ":", fixed = TRUE)[[1]]
@@ -358,6 +395,8 @@ export_method_of <- function(widget) {
   x <- widget$obj$x
   node <- tryCatch(x$spec$layers[[1]]$data$`__export_method`, error = function(e) NULL)
   if (is.null(node)) node <- tryCatch(x$dataEnv[[1]]$exportMethod, error = function(e) NULL)
+  # rMosaic 0.2.0 records the rung per SQL-string table under input_exports.
+  if (is.null(node)) node <- tryCatch(x$input_exports[[1]]$method, error = function(e) NULL)
   if (is.null(node)) NA_character_ else as.character(node)
 }
 
@@ -832,6 +871,8 @@ write_run_manifest(
                ggplot_point_size_mm = ggplot_point_size,
                point_diameter_px = c(sprintf("ggplot2:%s(measured)", format(ggplot_point_px)),
                                      "plotly_svg:4", "plotly_webgl:4", "mosaic_svg:4", "mosaic_raster:2px-bins",
-                                     "rdeckgl:4", "rdeckgl_arrow:4", "dbvisuals:4"),
+                                     "rdeckgl:4", "rdeckgl_arrow:4", "dbvisuals:4",
+                                     "vitessce:scatterplot-default"),
+               vitessce_input = "obsEmbedding.csv written by DuckDB COPY; vitessceR defaults (Vitessce JS from pinned CDN copies)",
                duckdb_memory_limit = duckdb_memory_limit)
 )

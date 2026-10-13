@@ -175,8 +175,9 @@ def verify(root, publication=True):
 # Linked-selection stage (benchmarks/linked_selection): one row per workflow,
 # size, replicate, brush and endpoint. Every planned brush must have settled,
 # within the deadline, on a linked view whose count matches an independent
-# DuckDB count of the page's selection (Mosaic histograms within the recorded
-# one-pixel edge bound, maps and the Shiny baseline exactly).
+# DuckDB count of the page's selection (Mosaic histograms between the counts
+# with each brush edge moved two pixels inward and outward, maps and the Shiny
+# baseline exactly).
 LINKED_MAPS = ('dbvisuals', 'shiny_ggplot')
 
 
@@ -206,9 +207,11 @@ def verify_linked_selection(root, manifest, publication):
         assert row['ok'].lower() == 'true', f"failed {key}: {row.get('error')}"
         latency = float(row['latency_ms'])
         assert math.isfinite(latency) and latency > 0, f'invalid latency {key}'
-        observed, expected, tolerance = float(row['observed']), float(row['expected']), float(row['tolerance'])
+        observed, expected = float(row['observed']), float(row['expected'])
         exact = row['endpoint'] == 'map' or row['workflow'] == 'shiny_ggplot'
-        assert abs(observed - expected) <= (0 if exact else tolerance), f'count mismatch {key}: {observed} vs {expected} (bound {tolerance})'
+        low, high = (expected, expected) if exact else (float(row['expected_low']), float(row['expected_high']))
+        assert low <= expected <= high, f'bound does not contain the exact count {key}'
+        assert low <= observed <= high, f'count mismatch {key}: {observed} outside [{low}, {high}]'
         assert row.get('webgl_renderer'), f'WebGL renderer not recorded {key}'
         if publication:
             assert row.get('load_mode') == 'http', f'not loaded over local HTTP {key}'

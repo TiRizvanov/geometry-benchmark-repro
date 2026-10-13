@@ -20,10 +20,10 @@
 # histogram total and map selection are compared here with an independent
 # DuckDB count of the selection the page reports (Mosaic's clause predicate;
 # x BETWEEN lo AND hi for the Shiny brush). Mosaic's crossfilter index answers
-# brushes at pixel resolution, so its histogram total may differ from that
-# count by the points within one pixel of either brush edge; that bound is
-# computed and recorded per brush. Maps and the Shiny baseline must match
-# exactly.
+# brushes at pixel resolution, so its histogram total must lie between the
+# counts of the same selection with each brush edge moved two pixels inward and
+# outward (recorded per brush as expected_low/expected_high). Maps and the Shiny
+# baseline must match exactly.
 #
 # Usage:
 #   Rscript benchmarks/linked_selection/benchmark_linked_selection.R \
@@ -181,21 +181,41 @@ measure <- function(workflow, n, db, dir) {
     shiny_ggplot = with_app(workflow, db, dir, NULL, function(url) run_probe("shiny_ggplot", url, n)))
 }
 
-# Independent counts for one brush. The selection is the page's own SQL
-# predicate where it reports one (Mosaic workflows: an interval brush on a
-# binned histogram may select raw values or whole bins, depending on the
-# Mosaic version) and x BETWEEN lo AND hi otherwise (the Shiny brush). The
-# tolerance is the number of points within one pixel of either brush edge,
-# the resolution of Mosaic's crossfilter index.
+# The selection as a template in its brush interval. Mosaic workflows report
+# their own SQL predicate (an interval brush on a binned histogram selects raw
+# values or whole bins, depending on the Mosaic version); the Shiny brush is
+# x BETWEEN lo AND hi. The predicate must hold exactly one BETWEEN whose bounds
+# are the brush's, so the same selection can be evaluated with moved edges.
+NUMBER_RX <- "-?[0-9]+(?:\\.[0-9]*)?(?:[eE][-+]?[0-9]+)?"
+INTERVAL_RX <- paste0("BETWEEN\\s+(", NUMBER_RX, ")\\s+AND\\s+(", NUMBER_RX, ")")
+interval_template <- function(predicate, lo, hi) {
+  if (is.null(predicate) || !nzchar(predicate)) return("x BETWEEN %.17g AND %.17g")
+  found <- regmatches(predicate, gregexpr(INTERVAL_RX, predicate, perl = TRUE))[[1]]
+  bounds <- regmatches(predicate, regexec(INTERVAL_RX, predicate, perl = TRUE))[[1]]
+  if (length(found) != 1L || !isTRUE(all.equal(as.numeric(bounds[2:3]), c(lo, hi))))
+    stop("brush interval not found once in the selection predicate: ", predicate)
+  sub(INTERVAL_RX, "BETWEEN %.17g AND %.17g", gsub("%", "%%", predicate, fixed = TRUE), perl = TRUE)
+}
+
+# Independent counts for one brush: the selection itself, and the same
+# selection with each brush edge moved EDGE_PIXELS inward (low) and outward
+# (high). Mosaic answers a brush from its crossfilter index, which bins the
+# brushed axis at pixel resolution, after the brush edge itself was rounded to
+# a pixel: up to one pixel each, so two in all. A bin-snapped selection can also
+# include or drop a whole bin when an edge sits within that margin of a bin
+# boundary (floating point decides which). A Mosaic histogram must lie within
+# [low, high]; maps and the Shiny baseline must equal the exact count.
+EDGE_PIXELS <- 2
 check_counts <- function(con, lo, hi, pixel, predicate = NULL) {
-  if (is.null(lo) || is.null(hi)) return(c(exact = NA_real_, tolerance = NA_real_))
-  selection <- if (!is.null(predicate) && nzchar(predicate)) predicate else
-    sprintf("x BETWEEN %.17g AND %.17g", lo, hi)
+  if (is.null(lo) || is.null(hi)) return(c(exact = NA_real_, low = NA_real_, high = NA_real_))
+  template <- interval_template(predicate, lo, hi)
+  selection <- function(a, b) sprintf(template, a, b)
+  margin <- EDGE_PIXELS * pixel
   q <- DBI::dbGetQuery(con, sprintf(paste(
-    "SELECT count(*) FILTER (WHERE %4$s) AS exact,",
-    "count(*) FILTER (WHERE x BETWEEN %1$.17g - %3$.17g AND %1$.17g + %3$.17g",
-    "OR x BETWEEN %2$.17g - %3$.17g AND %2$.17g + %3$.17g) AS edge FROM points"), lo, hi, pixel, selection))
-  c(exact = as.numeric(q$exact), tolerance = as.numeric(q$edge))
+    "SELECT count(*) FILTER (WHERE %s) AS exact, count(*) FILTER (WHERE %s) AS low,",
+    "count(*) FILTER (WHERE %s) AS high FROM points"),
+    selection(lo, hi), selection(lo + margin, hi - margin), selection(lo - margin, hi + margin)))
+  c(exact = as.numeric(q$exact), low = as.numeric(q$low), high = as.numeric(q$high))
 }
 
 # ── Main loop ────────────────────────────────────────────────────────────
@@ -222,21 +242,25 @@ for (n in all_n) for (rep_id in seq_len(replicates)) {
     pixel <- (range$x1 - range$x0) / max(1, (res$brush_px$x1 %||% plot_px[["width"]]) - (res$brush_px$x0 %||% 0))
     rows <- list()
     for (b in res$brushes) {
-      counts <- check_counts(ro, b$lo, b$hi, pixel, b$predicate)
+      counts <- tryCatch(check_counts(ro, b$lo, b$hi, pixel, b$predicate),
+                         error = function(e) c(exact = NA_real_, low = NA_real_, high = NA_real_))
       for (endpoint in c("hist", "map")) {
         latency <- b[[paste0(endpoint, "_ms")]]
         if (endpoint == "map" && workflow %in% c("rmosaic_wasm", "rmosaic_native")) next
         observed <- if (endpoint == "hist") b$hist_total else b$map_selected
-        # Exact for maps and for the Shiny baseline; Mosaic histograms within the
-        # one-pixel edge bound.
-        tol <- if (endpoint == "hist" && workflow != "shiny_ggplot") counts[["tolerance"]] else 0
-        count_ok <- !is.null(observed) && !is.na(counts[["exact"]]) && abs(as.numeric(observed) - counts[["exact"]]) <= tol
+        # Exact for maps and for the Shiny baseline; a Mosaic histogram within
+        # the counts of the selection with its edges moved two pixels.
+        bounded <- endpoint == "hist" && workflow != "shiny_ggplot"
+        low <- if (bounded) counts[["low"]] else counts[["exact"]]
+        high <- if (bounded) counts[["high"]] else counts[["exact"]]
+        count_ok <- !is.null(observed) && !is.na(low) && !is.na(high) &&
+          as.numeric(observed) >= low && as.numeric(observed) <= high
         err <- b$error %||% if (is.null(latency)) "endpoint not observed" else if (!count_ok) "count mismatch" else NA_character_
         rows[[length(rows) + 1L]] <- tibble::tibble(
           workflow = workflow, n_points = n, replicate = rep_id, workflow_order = order, brush = b$index,
           first_brush = b$index == 1L, endpoint = endpoint,
           latency_ms = as.numeric(latency %||% NA_real_), observed = as.numeric(observed %||% NA_real_),
-          expected = counts[["exact"]], tolerance = tol, lo = as.numeric(b$lo %||% NA_real_),
+          expected = counts[["exact"]], expected_low = low, expected_high = high, lo = as.numeric(b$lo %||% NA_real_),
           hi = as.numeric(b$hi %||% NA_real_), predicate = as.character(b$predicate %||% NA_character_),
           updates = as.integer(b$updates %||% NA_integer_),
           ready_s = as.numeric(res$ready_s %||% NA_real_),
@@ -249,7 +273,8 @@ for (n in all_n) for (rep_id in seq_len(replicates)) {
     if (!length(rows)) {
       rows[[1L]] <- tibble::tibble(workflow = workflow, n_points = n, replicate = rep_id, workflow_order = order,
         brush = NA_integer_, first_brush = NA, endpoint = NA_character_, latency_ms = NA_real_, observed = NA_real_,
-        expected = NA_real_, tolerance = NA_real_, lo = NA_real_, hi = NA_real_, predicate = NA_character_,
+        expected = NA_real_, expected_low = NA_real_, expected_high = NA_real_, lo = NA_real_, hi = NA_real_,
+        predicate = NA_character_,
         updates = NA_integer_,
         ready_s = as.numeric(res$ready_s %||% NA_real_), webgl_renderer = NA_character_, load_mode = NA_character_,
         ok = FALSE, error = paste(c(res$error %||% "no brush measured", unlist(res$console_errors)), collapse = " | "))
@@ -297,4 +322,4 @@ write_run_manifest(out_dir, run_status, "benchmark_linked_selection.R", extra = 
   data_source = "points(id, x, y), x and y standard normal, one DuckDB file per size/replicate",
   endpoint = "first frame showing the final linked state after the last pointer move of the drag",
   count_check = paste("DuckDB count of the page's selection predicate (Mosaic) or x BETWEEN lo AND hi (Shiny);",
-                      "Mosaic histograms within the points one pixel from either brush edge; maps exact")))
+                      "Mosaic histograms between the counts with each brush edge moved two pixels inward and outward; maps exact")))

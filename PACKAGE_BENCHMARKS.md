@@ -202,7 +202,9 @@ owned process group's physical footprint and is not an OS-enforced quota):
   final linked state (decided after 1.5 s of quiet). Each count is checked
   against DuckDB using the page's own selection predicate (the Mosaic in
   rMosaic selects whole bins under an interval brush; the one in dbVisuals
-  selects the raw interval). The first brush per page also builds Mosaic's
+  selects the raw interval); a Mosaic histogram must lie between the counts
+  with each brush edge moved two pixels inward and outward, maps and the Shiny
+  baseline must match exactly. The first brush per page also builds Mosaic's
   index and is reported separately.
 - vitessceR runs inside the point stages as backend `vitessce`; its cap is
   `VITESSCE_CAP` (default 5,000,000; Vitessce parses its CSV as one string,

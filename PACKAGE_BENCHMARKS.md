@@ -91,7 +91,7 @@ reproduce the 20 September run set. Its `mosaic_gl()` widget is the measured
 `dbvisuals` series, not SQLRooms Canvas. Set `DBVISUALS_SOURCE` to that checkout's
 `r-package` directory. The repository remains private pending author approval.
 
-Run sets from October 2026 on use dbVisuals 0.1.0.9005 (viewer bundle 0.2.12,
+Run sets from October 2026 on use dbVisuals 0.1.0 (viewer bundle 0.2.12,
 branch `fix/linked-map-mask-2026-10`, to be tagged before the run). It sends a
 linked selection to a scatter panel as one byte per row computed by
 DuckDB-WASM, where 0.1.0.9003 fetched every selected key and tested each row

@@ -237,7 +237,7 @@ for (n in all_n) for (rep_id in seq_len(replicates)) {
     dir <- file.path(work, sprintf("%s_%d_%d", workflow, n, rep_id))
     dir.create(dir)
     cat(sprintf("n=%s rep=%d %-15s", format(n, big.mark = ","), rep_id, workflow))
-    clock_before <- tryCatch(system2("python3", file.path(lib_dir, "clock_pair.py"), stdout = TRUE), error = function(e) NULL)
+    clock_before <- tryCatch(system2("python3", shQuote(file.path(lib_dir, "clock_pair.py")), stdout = TRUE), error = function(e) NULL)
     res <- tryCatch(measure(workflow, n, db, dir), error = function(e) list(success = FALSE, error = conditionMessage(e), brushes = list()))
     pixel <- (range$x1 - range$x0) / max(1, (res$brush_px$x1 %||% plot_px[["width"]]) - (res$brush_px$x0 %||% 0))
     rows <- list()
@@ -282,7 +282,7 @@ for (n in all_n) for (rep_id in seq_len(replicates)) {
     block <- dplyr::bind_rows(rows)
     if (length(clock_before)) {
       slept <- tryCatch({
-        a <- as.numeric(strsplit(clock_before, " ")[[1]]); b2 <- as.numeric(strsplit(system2("python3", file.path(lib_dir, "clock_pair.py"), stdout = TRUE), " ")[[1]])
+        a <- as.numeric(strsplit(clock_before, " ")[[1]]); b2 <- as.numeric(strsplit(system2("python3", shQuote(file.path(lib_dir, "clock_pair.py")), stdout = TRUE), " ")[[1]])
         (b2[[1]] - a[[1]]) - (b2[[2]] - a[[2]])
       }, error = function(e) NA_real_)
       block$sleep_seconds <- round(slept, 1)

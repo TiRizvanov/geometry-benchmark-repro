@@ -78,6 +78,26 @@ async function serveDirectory(root) {
   return bound ? server : null;
 }
 
+// Whether the file contains `needle`, read in 1 MiB chunks. A widget HTML with
+// its data inline passes V8's 512 MiB string limit (plotly at 20M points), so
+// readFileSync(..., 'utf8') throws before the page is ever opened.
+function fileContains(path, needle) {
+  const want = Buffer.from(needle);
+  const chunk = Buffer.alloc(1 << 20);
+  const fd = fsSync.openSync(path, 'r');
+  try {
+    let tail = Buffer.alloc(0);
+    for (let n; (n = fsSync.readSync(fd, chunk, 0, chunk.length, null)) > 0;) {
+      const seen = Buffer.concat([tail, chunk.subarray(0, n)]);
+      if (seen.includes(want)) return true;
+      tail = seen.subarray(Math.max(0, seen.length - want.length + 1));
+    }
+    return false;
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+
 async function measureRender() {
   const server = serve ? await serveDirectory(dirname(absPath)) : null;
   let url = server ? `http://127.0.0.1:${server.address().port}/${encodeURIComponent(basename(absPath))}` : `file://${absPath}`;
@@ -105,7 +125,7 @@ async function measureRender() {
       });
     }
 
-  const isVitessce = fsSync.readFileSync(absPath, 'utf8').includes('vitessceR');
+  const isVitessce = fileContains(absPath, 'vitessceR');
   // Vitessce 3.4.6 logs one SVG layout error on every page it draws (a view
   // measured before layout); it does not affect the drawn points. Only that
   // message, and only on vitessceR pages, is set aside, and it is reported.

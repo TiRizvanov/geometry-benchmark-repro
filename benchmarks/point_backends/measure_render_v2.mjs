@@ -141,6 +141,11 @@ async function measureRender() {
   // Vitessce draws through deck.gl without preserveDrawingBuffer, so a canvas
   // read outside its own frame comes back cleared. Only vitessceR pages get
   // the buffer kept; every other backend is unchanged.
+  // Vitessce also loads data through react-query 4, which pauses every fetch
+  // while navigator.onLine is false, and Chromium reports false whenever macOS
+  // has no network. The page reads only local files, so the machine's network
+  // state is pinned out of the measurement (runs 20261015 and 20261016 lost
+  // every vitessce observation to the browser timeout with Wi-Fi off).
   if (isVitessce) {
     await page.addInitScript(() => {
       const getContext = HTMLCanvasElement.prototype.getContext;
@@ -148,6 +153,7 @@ async function measureRender() {
         if (/webgl/.test(type)) attrs = {...(attrs || {}), preserveDrawingBuffer: true};
         return getContext.call(this, type, attrs);
       };
+      Object.defineProperty(Navigator.prototype, 'onLine', {configurable: true, get: () => true});
     });
   }
 

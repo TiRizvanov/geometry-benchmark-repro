@@ -1,0 +1,1606 @@
+diff -ruN base/NEWS.md new/NEWS.md
+--- a/NEWS.md	2026-09-16 21:42:52
++++ b/NEWS.md	2026-09-16 21:42:52
+@@ -1,3 +1,45 @@
++# rDeckgl 0.1.0.9008
++
++* Never disconnect a caller-supplied DuckDB connection. A Shiny session used to
++  close every connection it had seen when it ended, which killed the shared
++  connection an app opens once at top level and broke every later session in the
++  same R process. Only connections `deckgl()` opens itself are closed now.
++* Convert Arrow values that have no direct JavaScript number in the row
++  fallback. A DECIMAL column, which DuckDB produces for ordinary aggregates such
++  as `SUM` over integers, reached the layer as a raw Arrow object that
++  stringifies to "0" and throws on `valueOf()`. Convertible values become
++  numbers, the rest become `NULL` with one warning naming the column and type.
++* Report the real cause when a page saved with `selfcontained = TRUE` cannot
++  resolve a file-transport payload, instead of rendering an empty layer.
++* Scope an auto-created `data_dir` to the Shiny session and remove it when the
++  session ends, rather than leaving one temporary directory per render.
++
++# rDeckgl 0.1.0.9007
++
++* Ship `data_transport = "file"` payloads as an html dependency attachment of
++  the widget, so the relative Arrow/Parquet URL resolves in the RStudio Viewer,
++  in Shiny and after `htmlwidgets::saveWidget(selfcontained = FALSE)` into any
++  directory, not only when the page is served from `data_dir`. `data_dir` now
++  defaults to a session temporary directory.
++* Refuse a DuckDB data node whose query holds more than one SQL statement. The
++  `COPY` rung could not parse it and the record-batch rung would have executed
++  every statement on the caller's connection and exported the last result.
++* Skip binary attribute binding when a bound column contains NULL values, and
++  read such columns element-wise in the row fallback: `toArray()` ignores the
++  Arrow validity bitmap and would have rendered raw buffer bytes.
++
++# rDeckgl 0.1.0.9006
++
++* Export `format = "arrow"` DuckDB data nodes straight from the database
++  engine instead of materialising rows in R: `COPY (FORMAT ARROWS)` when the
++  nanoarrow extension loads, otherwise Arrow record-batch streaming, otherwise
++  `COPY (FORMAT PARQUET)`. File transport writes into `data_dir`; inline
++  transport embeds the exported bytes. Nodes record the `__export_method`.
++* Bind Arrow and Parquet payloads of standard layers such as ScatterplotLayer
++  as deck.gl binary attributes for column-reference `getPosition`,
++  `getFillColor` and `getRadius` accessors across all record batches. Other
++  row-referencing accessors fall back to row objects with a console warning.
++
+ # rDeckgl 0.1.0.9005
+ 
+ * Preallocate hydrated rows for ordinary atomic columns while retaining named
+diff -ruN base/R/deckgl.R new/R/deckgl.R
+--- a/R/deckgl.R	2026-09-16 21:42:52
++++ b/R/deckgl.R	2026-09-16 21:42:52
+@@ -15,20 +15,53 @@
+ #' @param data      Named list of data.frames to register in DuckDB. These tables
+ #'                  can be referenced in the spec using `type = "duckdb"` data nodes.
+ #' @param con       Optional DuckDB connection to use for queries. If provided,
+-#'                  this connection will be used instead of creating a new one.
+-#'                  This is useful for GeoArrow workflows where you need spatial
+-#'                  extension and geometry tables already set up.
++#'                  this connection is used instead of creating a new one, which
++#'                  is useful for GeoArrow workflows where the spatial extension
++#'                  and geometry tables are already set up. `rDeckgl` never
++#'                  disconnects a supplied connection, in a Shiny session or
++#'                  otherwise; only connections it opens itself are closed, when
++#'                  the call returns or when the Shiny session that serves their
++#'                  queries ends.
+ #' @param data_transport How hydrated Arrow/Parquet query results are delivered
+ #'                  to the browser. `"auto"` uses `"file"` when `data_dir` is
+ #'                  supplied and otherwise falls back to `"inline"` for portable
+ #'                  widgets; `"inline"` embeds base64 payloads in the widget;
+ #'                  `"file"` writes binary files to `data_dir` and uses relative
+-#'                  URLs.
+-#' @param data_dir  Directory for `"file"` transport. Serve or save the widget
++#'                  URLs. Data nodes with `format = "arrow"` are exported by
++#'                  DuckDB itself under either transport; see Details.
++#' @param data_dir  Directory for `"file"` transport; when omitted a session
++#'                  temporary directory is used. The data files travel with the
++#'                  widget as an html dependency attachment, so
++#'                  `htmlwidgets::saveWidget(selfcontained = FALSE)`, the
++#'                  RStudio Viewer and Shiny all resolve them
++#'                  (`selfcontained = TRUE` is not supported for file
++#'                  transport). Serve or save the widget
+ #'                  from the same directory so relative URLs resolve.
+ #' @param width     CSS or pixel width (e.g. "100\%", "600px", or numeric).
+ #' @param height    CSS or pixel height (e.g. "100\%", "600px", or numeric).
+ #'
++#' @details
++#' A `type = "duckdb"` data node with `format = "arrow"` never materialises
++#' query rows in R. DuckDB writes the result straight to a binary file using
++#' the first method that succeeds: `COPY ... (FORMAT ARROWS)` when the
++#' community `nanoarrow` DuckDB extension can be loaded, otherwise Arrow
++#' record-batch streaming through `arrow::write_ipc_stream()`, otherwise
++#' `COPY ... (FORMAT PARQUET)`. With `data_transport = "file"` that file is
++#' written into `data_dir` and the node carries a relative `__arrow_url` (or
++#' `__parquet_url`); with `"inline"` its bytes are base64-encoded into the
++#' widget as `__arrow` (or `__parquet`). Either way the node records the
++#' method in `__export_method` (`"copy_arrows"`, `"record_batch_stream"` or
++#' `"copy_parquet"`). Extensions are never installed on a user-supplied
++#' `con`; only `LOAD nanoarrow` is attempted.
++#'
++#' In the browser, standard layers such as `ScatterplotLayer` bind such a
++#' table as binary attributes rather than row objects when `getPosition`,
++#' `getFillColor` and `getRadius` are plain column references, for example
++#' `"@@@@=[x, y]"`, `"@@@@=[x, y, 0]"`, `"@@@@=[r, g, b]"` and `"@@@@=radius"`
++#' (or `list(fields = c("x", "y"))`). Constant colours and radii stay plain
++#' props. Any other accessor that references row fields makes the layer fall
++#' back to row objects, with a console warning naming the accessor.
++#'
+ #' @return An htmlwidget that renders the Deck.gl visualization.
+ #'
+ #' @examples
+@@ -85,11 +118,14 @@
+     data_transport <- if (!is.null(data_dir)) "file" else "inline"
+   }
+   if (identical(data_transport, "file")) {
++    if (is.null(data_dir)) data_dir <- .deckgl_session_data_dir("rdeckgl-data-")
+     if (!is.character(data_dir) || length(data_dir) != 1L || !nzchar(data_dir)) {
+-      stop("'data_dir' is required when data_transport = 'file'.", call. = FALSE)
++      stop("'data_dir' must be a single directory path.", call. = FALSE)
+     }
+     dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+   }
++  .deckgl_reset_data_files()
++  on.exit(.deckgl_reset_data_files(), add = TRUE)
+ 
+   # 1) Determine format
+   fmt <- specType
+@@ -152,9 +188,14 @@
+   # 4) Setup DuckDB connection with spatial support
+   # Use provided connection or create a new one
+   own_con <- is.null(con)
++  # A connection this function opened is closed when the call returns, unless a
++  # Shiny session takes it over to serve the widget's queries. A connection the
++  # caller supplied is never closed here: the caller owns its lifetime, and
++  # closing it would break every later session in the same R process.
++  keep_own_con <- FALSE
+   if (own_con) {
+     con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+-    on.exit(try(DBI::dbDisconnect(con), silent = TRUE), add = TRUE)
++    on.exit(if (!keep_own_con) try(DBI::dbDisconnect(con), silent = TRUE), add = TRUE)
+     
+     # Load spatial extension for GeoArrow support
+     try(DBI::dbExecute(con, "INSTALL spatial"), silent = TRUE)
+@@ -248,13 +289,15 @@
+   session <- shiny::getDefaultReactiveDomain()
+ 
+   if (!is.null(session) && !is.null(con)) {
+-    # Store connection in session userData
+-    session$userData$deckglConnections <-
+-      c(session$userData$deckglConnections, setNames(list(con), uid))
++    # The session serves queries after this call returns, so a connection this
++    # function opened must outlive the call and is handed to the session to
++    # close. Caller-supplied connections are deliberately not registered.
++    keep_own_con <- TRUE
++    if (own_con) {
++      session$userData$deckglConnections <-
++        c(session$userData$deckglConnections, setNames(list(con), uid))
++    }
+ 
+-    # Override on.exit to prevent premature disconnection
+-    on.exit(NULL)
+-
+     # Register query handler
+     shiny::observeEvent(
+       session$input[[paste0(uid, "_deckgl_query")]],
+@@ -328,12 +371,14 @@
+       ignoreNULL = TRUE
+     )
+ 
+-    # Cleanup connections on session end
++    # Close only the connections this package opened; a supplied connection is
++    # left exactly as the caller handed it over.
+     if (is.null(session$userData$.deckglCleanup)) {
+       session$onSessionEnded(function() {
+         lapply(session$userData$deckglConnections, function(cnn) {
+           try(DBI::dbDisconnect(cnn), silent = TRUE)
+         })
++        session$userData$deckglConnections <- NULL
+       })
+       session$userData$.deckglCleanup <- TRUE
+     }
+@@ -346,18 +391,75 @@
+   )
+   attr(widget_data, "TOJSON_FUNC") <- .deckgl_to_json
+ 
++  data_dependency <- if (identical(data_transport, "file")) {
++    .deckgl_data_dependency(.deckgl_recorded_data_files(), data_dir, uid)
++  } else NULL
++
+   htmlwidgets::createWidget(
+     name = "deckgl",
+     x = widget_data,
+     width = width,
+     height = height,
+     package = "rDeckgl",
++    dependencies = if (is.null(data_dependency)) NULL else list(data_dependency),
+     preRenderHook = .deckgl_pre_render,
+     sizingPolicy = htmlwidgets::sizingPolicy(browser.fill = TRUE)
+   )
+ }
+ 
+ 
++# Files written for `data_transport = "file"` during one deckgl() call. The
++# widget must ship them as an html dependency attachment, otherwise a relative
++# URL only resolves when the page happens to be served from `data_dir`.
++# An auto-created data directory is scoped to the Shiny session that renders the
++# widget: one directory per session instead of one per render, removed when the
++# session ends. Outside Shiny it is a session temporary directory as before.
++# Re-rendering a widget still writes a new payload into that directory; the
++# previous one is removed with the directory when the session ends.
++.deckgl_session_data_dir <- function(prefix) {
++  session <- if (requireNamespace("shiny", quietly = TRUE)) shiny::getDefaultReactiveDomain() else NULL
++  if (is.null(session)) return(tempfile(prefix))
++  existing <- session$userData$.deckgl_data_dir
++  if (!is.null(existing) && dir.exists(existing)) return(existing)
++  path <- tempfile(prefix)
++  dir.create(path, recursive = TRUE, showWarnings = FALSE)
++  session$userData$.deckgl_data_dir <- path
++  session$onSessionEnded(function() unlink(path, recursive = TRUE))
++  path
++}
++
++.deckgl_data_file_registry <- new.env(parent = emptyenv())
++.deckgl_data_file_registry$files <- character()
++
++.deckgl_reset_data_files <- function() {
++  .deckgl_data_file_registry$files <- character()
++  invisible(NULL)
++}
++
++.deckgl_record_data_file <- function(path) {
++  .deckgl_data_file_registry$files <- c(.deckgl_data_file_registry$files, path)
++  invisible(path)
++}
++
++.deckgl_recorded_data_files <- function() unique(.deckgl_data_file_registry$files)
++
++# One dependency per widget, carrying its data files as attachments. htmltools
++# copies attachments next to the page on save and print (RStudio Viewer), and
++# Shiny serves the directory, so the relative URLs in the spec resolve in all
++# three contexts.
++.deckgl_data_dependency <- function(files, data_dir, uid) {
++  files <- files[file.exists(files)]
++  if (!length(files)) return(NULL)
++  htmltools::htmlDependency(
++    name = paste0("deckgl-data-", uid),
++    version = as.character(utils::packageVersion("rDeckgl")),
++    src = c(file = normalizePath(data_dir, winslash = "/", mustWork = TRUE)),
++    attachment = stats::setNames(basename(files), paste0("data", seq_along(files))),
++    all_files = FALSE
++  )
++}
++
++
+ #' Export a DuckDB query to Arrow IPC bytes via ADBC
+ #'
+ #' Uses the ADBC driver (adbcdrivermanager) to execute a query and capture
+@@ -534,6 +636,7 @@
+               if (!file.copy(temp_parquet, target, overwrite = TRUE)) {
+                 stop("Failed to write Parquet data file: ", target, call. = FALSE)
+               }
++              .deckgl_record_data_file(target)
+               return(list(
+                 `__parquet_url` = basename(target),
+                 `__geoarrow` = TRUE
+@@ -551,20 +654,9 @@
+           })
+           return(result)
+         } else if (fmt == "arrow") {
+-          # Regular Arrow format without GeoArrow metadata
+-          df <- DBI::dbGetQuery(con, query)
+-          if (!is.data.frame(df) || nrow(df) == 0) {
+-            return(list(
+-              `__arrow` = "",
+-              `__arrow_format` = "stream"
+-            ))
+-          }
+-          df[] <- lapply(df, function(col) {
+-            if (is.factor(col)) as.character(col) else col
+-          })
+-          arrow_table <- arrow::as_arrow_table(df)
+-          raw_bytes <- arrow::write_to_raw(arrow_table, format = "stream")
+-          return(.deckgl_arrow_data_node(raw_bytes, data_transport, data_dir, "arrow"))
++          # Regular Arrow format without GeoArrow metadata. DuckDB writes the
++          # result itself, so rows never enter R.
++          return(.deckgl_export_arrow_data_node(con, query, data_transport, data_dir))
+         } else {
+           # Default JSON format
+           df <- DBI::dbGetQuery(con, query)
+@@ -624,17 +716,134 @@
+   transform_node(spec, inside_data = FALSE)
+ }
+ 
+-.deckgl_write_data_file <- function(raw_bytes, data_dir, prefix, ext) {
++# One statement only. The check is deliberately conservative: a ';' anywhere
++# other than the end (including inside a string literal) is refused rather than
++# parsed, because the export ladder hands the text to several engines.
++.deckgl_single_statement <- function(query) {
++  if (!is.character(query) || length(query) != 1L) {
++    stop("A DuckDB data node needs a single SQL string.", call. = FALSE)
++  }
++  trimmed <- sub("[[:space:];]+$", "", query)
++  if (grepl(";", trimmed, fixed = TRUE)) {
++    stop("A DuckDB data node must contain a single SQL statement; ",
++         "remove the ';' inside the query.", call. = FALSE)
++  }
++  trimmed
++}
++
++.deckgl_data_file_stem <- function(data_dir, prefix) {
+   if (!is.character(data_dir) || length(data_dir) != 1L || !nzchar(data_dir)) {
+     stop("'data_dir' is required for file transport.", call. = FALSE)
+   }
+   dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+-  path <- file.path(
++  file.path(
+     data_dir,
+-    sprintf("deckgl_%s_%08x%s", prefix, sample.int(.Machine$integer.max, 1L), ext)
++    sprintf("deckgl_%s_%08x", prefix, sample.int(.Machine$integer.max, 1L))
+   )
++}
++
++.deckgl_write_data_file <- function(raw_bytes, data_dir, prefix, ext) {
++  path <- paste0(.deckgl_data_file_stem(data_dir, prefix), ext)
+   writeBin(raw_bytes, path)
++  .deckgl_record_data_file(path)
+   list(`__arrow_url` = basename(path))
++}
++
++# Export a query result straight from DuckDB into a binary file. Rows never
++# pass through R: each rung streams from the database engine, and the ladder
++# only descends when a rung is unavailable on this DuckDB build.
++#   1. COPY (FORMAT ARROWS): needs the community nanoarrow extension.
++#   2. Arrow record-batch streaming through arrow::write_ipc_stream().
++#   3. COPY (FORMAT PARQUET): always available.
++.deckgl_export_query_file <- function(con, query, path_stem) {
++  # COPY wraps the query in parentheses, so a trailing semicolon would break the
++  # first rung for a cosmetic reason. Anything beyond one statement is refused:
++  # the COPY rung would fail to parse and the record-batch rung would execute
++  # every statement on the caller's connection and export the last result.
++  query <- .deckgl_single_statement(query)
++  failures <- character()
++  attempt <- function(method, format, export) {
++    path <- paste0(path_stem, ".", format)
++    ok <- tryCatch({
++      export(path)
++      TRUE
++    }, error = function(e) {
++      failures[[method]] <<- conditionMessage(e)
++      FALSE
++    })
++    if (!ok) {
++      # A failed rung may leave a partial file behind.
++      unlink(path)
++      return(NULL)
++    }
++    list(path = path, format = format, method = method)
++  }
++
++  # Loading is a probe, not an install: a user-supplied connection keeps its
++  # extension set, and a missing extension simply skips the first rung.
++  nanoarrow_loaded <- tryCatch({
++    DBI::dbExecute(con, "LOAD nanoarrow")
++    TRUE
++  }, error = function(e) {
++    failures[["copy_arrows"]] <<- paste("LOAD nanoarrow:", conditionMessage(e))
++    FALSE
++  })
++  if (nanoarrow_loaded) {
++    result <- attempt("copy_arrows", "arrows", function(path) {
++      DBI::dbExecute(con, sprintf(
++        "COPY (%s) TO %s (FORMAT ARROWS)", query, DBI::dbQuoteString(con, path)
++      ))
++    })
++    if (!is.null(result)) return(result)
++  }
++
++  result <- attempt("record_batch_stream", "arrows", function(path) {
++    res <- DBI::dbSendQuery(con, query, arrow = TRUE)
++    on.exit(DBI::dbClearResult(res), add = TRUE)
++    arrow::write_ipc_stream(duckdb::duckdb_fetch_record_batch(res), path)
++  })
++  if (!is.null(result)) return(result)
++
++  result <- attempt("copy_parquet", "parquet", function(path) {
++    DBI::dbExecute(con, sprintf(
++      "COPY (%s) TO %s (FORMAT PARQUET)", query, DBI::dbQuoteString(con, path)
++    ))
++  })
++  if (!is.null(result)) return(result)
++
++  stop(
++    "Failed to export the DuckDB query result as Arrow or Parquet. ",
++    paste(sprintf("%s: %s", names(failures), failures), collapse = "; "),
++    call. = FALSE
++  )
++}
++
++# Build the data node for format = "arrow". File transport exports directly
++# into data_dir; inline transport exports to a temporary file, then embeds
++# its bytes. Neither path fetches rows into R.
++.deckgl_export_arrow_data_node <- function(con, query, data_transport, data_dir) {
++  if (identical(data_transport, "file")) {
++    exported <- .deckgl_export_query_file(
++      con, query, .deckgl_data_file_stem(data_dir, "arrow")
++    )
++    .deckgl_record_data_file(exported$path)
++    node <- if (identical(exported$format, "arrows")) {
++      list(`__arrow_url` = basename(exported$path), `__arrow_format` = "stream")
++    } else {
++      list(`__parquet_url` = basename(exported$path))
++    }
++  } else {
++    exported <- .deckgl_export_query_file(con, query, tempfile("deckgl_arrow_"))
++    on.exit(unlink(exported$path), add = TRUE)
++    raw_bytes <- readBin(exported$path, "raw", file.info(exported$path)$size)
++    node <- if (identical(exported$format, "arrows")) {
++      .deckgl_arrow_data_node(raw_bytes, "inline", NULL, "arrow")
++    } else {
++      list(`__parquet` = base64enc::base64encode(raw_bytes))
++    }
++  }
++  node$`__export_method` <- exported$method
++  node
+ }
+ 
+ .deckgl_arrow_data_node <- function(raw_bytes, data_transport, data_dir, prefix, geoarrow = FALSE) {
+diff -ruN base/inst/htmlwidgets/deckgl.js new/inst/htmlwidgets/deckgl.js
+--- a/inst/htmlwidgets/deckgl.js	2026-09-16 21:42:52
++++ b/inst/htmlwidgets/deckgl.js	2026-09-16 21:42:52
+@@ -312,6 +312,7 @@
+ 
+   // Helper: Fetch Parquet from URL and parse to Arrow table
+   async function parseParquetFromUrl(url) {
++    url = resolveAttachmentUrl(url);
+     if (!url || url === '') return null;
+     if (!arrow) {
+       console.warn('[deckgl] Apache Arrow not available');
+@@ -382,7 +383,43 @@
+   }
+ 
+   // Helper: Fetch Arrow IPC from URL and parse to Arrow table
+-  async function parseArrowFromUrl(url) {
++  // A data file written for file transport travels with the widget as an html
++  // dependency attachment, so the page may serve it from the dependency
++  // directory rather than beside the HTML. Prefer the attachment link when the
++  // page has one; fall back to the relative name (file served next to the page).
++  function resolveAttachmentUrl(name) {
++    if (typeof name !== 'string' || name === '') return name;
++    if (/^([a-z]+:)?\/\//i.test(name) || name.startsWith('data:')) return name;
++    try {
++      const links = document.querySelectorAll('link[rel="attachment"]');
++      for (const link of links) {
++        const href = link.getAttribute('href');
++        if (!href) continue;
++        if (href === name || href.endsWith('/' + name)) return href;
++      }
++    } catch (e) {
++      // document may be unavailable in a non-browser test harness
++    }
++    // saveWidget(selfcontained = TRUE) inlines attachments as data: URIs, which
++    // cannot be matched by name, so the page would fall back to the bare file
++    // name and 404. Say so rather than letting the layer render empty.
++    try {
++      const inlined = [...document.querySelectorAll('link[rel="attachment"]')]
++        .some(link => (link.getAttribute('href') || '').startsWith('data:'));
++      if (inlined) {
++        console.error('[%s] "%s" cannot be resolved because this page was saved ' +
++          'with selfcontained = TRUE, which inlines the data file as a data: URI. ' +
++          'Save with htmlwidgets::saveWidget(selfcontained = FALSE) for file transport.',
++          'deckgl', name);
++      }
++    } catch (e) {
++      // document may be unavailable outside a browser
++    }
++    return name;
++  }
++
++  async function parseArrowFromUrl(rawUrl) {
++    const url = resolveAttachmentUrl(rawUrl);
+     if (!url || url === '') return null;
+     if (!arrow) {
+       console.warn('[deckgl] Apache Arrow not available');
+@@ -1459,14 +1496,226 @@
+     return layers;
+   }
+ 
++  // Convert an Arrow table into deck.gl binary attributes for a standard
++  // (non-GeoArrow) layer. Column references in getPosition, getFillColor and
++  // getRadius become typed arrays spanning every record batch. Any other
++  // accessor that references row fields cannot run against binary data, so
++  // the whole table is converted to row objects instead. Returns
++  // {binary: {length, attributes}} or {rows}.
++  function arrowTableToBinaryAttributes(table, layerSpec) {
++    const numRows = table.numRows;
++    const layerName = layerSpec.id || layerSpec['@@type'] || 'layer';
++    const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
++    const numberLiteral = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
++    const binaryAccessors = {getPosition: [2, 3], getFillColor: [3, 4], getRadius: [1, 1]};
++
++    // "@@=[x, y, 0]", "@@=radius" or {fields: [...]} into column/constant
++    // elements; null when the value is not a plain column reference.
++    function parseElements(value) {
++      let parts;
++      if (value && typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.fields)) {
++        parts = value.fields;
++      } else if (typeof value === 'string' && value.startsWith('@@=')) {
++        const body = value.slice(3).trim();
++        parts = body.startsWith('[') && body.endsWith(']') ? body.slice(1, -1).split(',') : [body];
++      } else {
++        return null;
++      }
++      const elements = [];
++      for (const part of parts) {
++        const text = typeof part === 'string' ? part.trim() : part;
++        if (typeof text === 'number' && Number.isFinite(text)) {
++          elements.push({constant: text});
++        } else if (typeof text === 'string' && identifier.test(text)) {
++          elements.push({column: text});
++        } else if (typeof text === 'string' && numberLiteral.test(text)) {
++          elements.push({constant: Number(text)});
++        } else {
++          return null;
++        }
++      }
++      return elements.length > 0 ? elements : null;
++    }
++
++    function columnValues(name) {
++      const column = table.getChild(name);
++      if (!column) {
++        throw new Error(`column "${name}" is not in the query result`);
++      }
++      // toArray() returns the raw values buffer and ignores the validity
++      // bitmap, so a NULL cell would contribute whatever bytes sit in its slot.
++      if (Number(column.nullCount) > 0) {
++        throw new Error(`column "${name}" contains NULL values`);
++      }
++      // toArray() concatenates record batches; a typed array of a different
++      // length means a multi-word type such as DECIMAL.
++      const values = column.toArray();
++      if (values.length !== numRows) {
++        throw new Error(`column "${name}" has an unsupported type ${column.type}`);
++      }
++      return values;
++    }
++
++    function rowObjects(reason) {
++      console.warn(`[deckgl] ${layerName}: ${reason}; converting the Arrow table to row objects instead of binary attributes. Row objects are slower and, for Arrow types without a numeric representation, lossy.`);
++      const names = table.schema.fields.map(f => f.name);
++      const columns = names.map(name => {
++        const column = table.getChild(name);
++        // toArray() ignores the validity bitmap, so a column with NULLs must be
++        // read element-wise to keep them null instead of raw buffer bytes.
++        if (Number(column.nullCount) > 0) return Array.from(column);
++        const values = column.toArray();
++        return values.length === numRows ? values : Array.from(column);
++      });
++      // DuckDB returns DECIMAL for ordinary aggregates such as SUM or AVG over
++      // integers, and Arrow represents those as multi-word objects. Handing one
++      // to deck.gl renders nothing useful: it stringifies to "0" and its
++      // valueOf() throws. Convert what can be converted and drop the rest,
++      // naming the column once so the cause is visible.
++      const unconvertible = new Set();
++      const scalar = (value, name, type) => {
++        if (value === null || value === undefined || typeof value === 'number') return value;
++        if (typeof value === 'bigint') return Number(value);
++        if (typeof value === 'string' || typeof value === 'boolean') return value;
++        const asNumber = Number(value);
++        if (Number.isFinite(asNumber)) return asNumber;
++        unconvertible.add(`${name} (${type})`);
++        return null;
++      };
++      const types = names.map(name => String(table.getChild(name).type));
++      const rows = new Array(numRows);
++      for (let i = 0; i < numRows; i++) {
++        const row = {};
++        for (let c = 0; c < names.length; c++) {
++          row[names[c]] = scalar(columns[c][i], names[c], types[c]);
++        }
++        rows[i] = row;
++      }
++      if (unconvertible.size) {
++        console.warn(`[deckgl] ${layerName}: dropped values of column(s) ` +
++          `${[...unconvertible].join(', ')}: this Arrow type has no numeric ` +
++          'representation the layer can use. Cast the column in SQL, for ' +
++          'example with CAST(... AS DOUBLE).');
++      }
++      return {rows};
++    }
++
++    function interleave(out, stride, elements, fill) {
++      elements.forEach((element, k) => {
++        if ('constant' in element) {
++          for (let i = 0; i < numRows; i++) out[i * stride + k] = element.constant;
++          return;
++        }
++        const values = columnValues(element.column);
++        for (let i = 0; i < numRows; i++) out[i * stride + k] = Number(values[i]);
++      });
++      for (let k = elements.length; k < stride; k++) {
++        for (let i = 0; i < numRows; i++) out[i * stride + k] = fill;
++      }
++      return out;
++    }
++
++    const references = {};
++    for (const [key, value] of Object.entries(layerSpec)) {
++      if (key === 'data') continue;
++      const isReference = (typeof value === 'string' && value.startsWith('@@=')) ||
++        (value && typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.fields));
++      if (!isReference) continue;
++      if (!(key in binaryAccessors)) {
++        return rowObjects(`accessor ${key} = ${JSON.stringify(value)} references row fields`);
++      }
++      const elements = parseElements(value);
++      const [min, max] = binaryAccessors[key];
++      if (!elements || elements.length < min || elements.length > max) {
++        return rowObjects(`accessor ${key} = ${JSON.stringify(value)} is not a plain column reference`);
++      }
++      references[key] = elements;
++    }
++    if (!references.getPosition) {
++      return rowObjects('getPosition is not a column reference');
++    }
++
++    try {
++      const attributes = {
++        getPosition: {value: interleave(new Float32Array(numRows * 3), 3, references.getPosition, 0), size: 3}
++      };
++      if (references.getFillColor) {
++        attributes.getFillColor = {
++          value: interleave(new Uint8Array(numRows * 4), 4, references.getFillColor, 255),
++          size: 4,
++          normalized: true
++        };
++      }
++      if (references.getRadius) {
++        attributes.getRadius = {value: interleave(new Float32Array(numRows), 1, references.getRadius, 0), size: 1};
++      }
++      return {binary: {length: numRows, attributes}};
++    } catch (err) {
++      return rowObjects(err.message);
++    }
++  }
++
++  // Load binary payloads referenced by standard (non-GeoArrow) layers. The
++  // result is aligned with layerSpecs: null where the layer keeps its spec
++  // data, otherwise the arrowTableToBinaryAttributes() result.
++  async function processStandardArrowLayers(layerSpecs) {
++    const loaded = new Array(layerSpecs.length).fill(null);
++    for (let i = 0; i < layerSpecs.length; i++) {
++      const layerSpec = layerSpecs[i];
++      const dataNode = layerSpec && layerSpec.data;
++      if (!dataNode || typeof dataNode !== 'object' || Array.isArray(dataNode)) continue;
++      let arrowTable = null;
++      if ('__arrow' in dataNode) {
++        arrowTable = await parseArrowIPC(dataNode.__arrow);
++      } else if (dataNode.__arrow_url) {
++        arrowTable = await parseArrowFromUrl(dataNode.__arrow_url);
++      } else if ('__parquet' in dataNode) {
++        arrowTable = await parseParquetBase64(dataNode.__parquet);
++      } else if (dataNode.__parquet_url) {
++        arrowTable = await parseParquetFromUrl(dataNode.__parquet_url);
++      } else {
++        continue;
++      }
++      if (!arrowTable) {
++        console.warn(`[deckgl] ${layerSpec.id || layerSpec['@@type']}: no Arrow data could be loaded; rendering an empty layer`);
++        loaded[i] = {rows: []};
++        continue;
++      }
++      loaded[i] = arrowTableToBinaryAttributes(arrowTable, layerSpec);
++      if (loaded[i].binary) {
++        console.log(`[deckgl] ${layerSpec.id || layerSpec['@@type']}: bound ${arrowTable.numRows} rows as binary attributes`,
++          Object.keys(loaded[i].binary.attributes));
++      }
++    }
++    return loaded;
++  }
++
++  // Replace converted layers with clones carrying their binary data. Layers
++  // are matched by position while the converter kept them aligned, else by id.
++  function attachBinaryLayerData(layers, layerSpecs, loaded) {
++    if (!Array.isArray(layers)) return layers;
++    const aligned = layers.length === layerSpecs.length;
++    return layers.map((layer, i) => {
++      const index = aligned ? i : layerSpecs.findIndex(s => s && s.id !== undefined && layer && s.id === layer.id);
++      const payload = index >= 0 ? loaded[index] : null;
++      if (!payload || !payload.binary || !layer || typeof layer.clone !== 'function') return layer;
++      return layer.clone({data: payload.binary});
++    });
++  }
++
+   // Process GeoArrow layers (convert WKB, create layer instances)
+   const geoArrowLayers = await processGeoArrowLayers(spec.layers || []);
+ 
+   // Prepare spec for JSONConverter - only standard (non-GeoArrow) layers
+   const standardLayerSpecs = (spec.layers || []).filter(l => !isGeoArrowLayerType(l['@@type']));
++  const standardLayerData = await processStandardArrowLayers(standardLayerSpecs);
+   const specForConverter = {
+     ...spec,
+-    layers: standardLayerSpecs
++    // Binary attributes are attached after conversion; row objects convert as-is.
++    layers: standardLayerSpecs.map((layerSpec, i) => {
++      const payload = standardLayerData[i];
++      return payload ? {...layerSpec, data: payload.rows || []} : layerSpec;
++    })
+   };
+   console.log('[deckgl] Spec for JSONConverter:', {
+     hasViews: !!specForConverter.views,
+@@ -1529,7 +1778,7 @@
+ 
+   // Fallback: if no layers were created, try converting each standard layer individually
+   if (!props.layers || props.layers.length === 0) {
+-    const fallbackLayers = (standardLayerSpecs || [])
++    const fallbackLayers = (specForConverter.layers || [])
+       .map((layerSpec) => {
+         try {
+           return converter.convert(layerSpec);
+@@ -1545,6 +1794,7 @@
+       props.layers = fallbackLayers;
+     }
+   }
++  props.layers = attachBinaryLayerData(props.layers, standardLayerSpecs, standardLayerData);
+ 
+   // Views: use JSONConverter to build view instances, then ensure controller is enabled for MapView
+   if (!props.views && spec.views) {
+diff -ruN base/man/deckgl.Rd new/man/deckgl.Rd
+--- a/man/deckgl.Rd	2026-05-23 21:05:47
++++ b/man/deckgl.Rd	2026-09-16 21:42:52
+@@ -26,18 +26,29 @@
+ can be referenced in the spec using `type = "duckdb"` data nodes.}
+ 
+ \item{con}{Optional DuckDB connection to use for queries. If provided,
+-this connection will be used instead of creating a new one.
+-This is useful for GeoArrow workflows where you need spatial
+-extension and geometry tables already set up.}
++this connection is used instead of creating a new one, which
++is useful for GeoArrow workflows where the spatial extension
++and geometry tables are already set up. `rDeckgl` never
++disconnects a supplied connection, in a Shiny session or
++otherwise; only connections it opens itself are closed, when
++the call returns or when the Shiny session that serves their
++queries ends.}
+ 
+ \item{data_transport}{How hydrated Arrow/Parquet query results are delivered
+ to the browser. `"auto"` uses `"file"` when `data_dir` is
+ supplied and otherwise falls back to `"inline"` for portable
+ widgets; `"inline"` embeds base64 payloads in the widget;
+ `"file"` writes binary files to `data_dir` and uses relative
+-URLs.}
++URLs. Data nodes with `format = "arrow"` are exported by
++DuckDB itself under either transport; see Details.}
+ 
+-\item{data_dir}{Directory for `"file"` transport. Serve or save the widget
++\item{data_dir}{Directory for `"file"` transport; when omitted a session
++temporary directory is used. The data files travel with the
++widget as an html dependency attachment, so
++`htmlwidgets::saveWidget(selfcontained = FALSE)`, the
++RStudio Viewer and Shiny all resolve them
++(`selfcontained = TRUE` is not supported for file
++transport). Serve or save the widget
+ from the same directory so relative URLs resolve.}
+ 
+ \item{width}{CSS or pixel width (e.g. "100\%", "600px", or numeric).}
+@@ -50,6 +61,28 @@
+ \description{
+ Creates an interactive deck.gl visualization from a JSON or YAML specification.
+ Supports server-side data hydration via DuckDB for efficient data handling.
++}
++\details{
++A `type = "duckdb"` data node with `format = "arrow"` never materialises
++query rows in R. DuckDB writes the result straight to a binary file using
++the first method that succeeds: `COPY ... (FORMAT ARROWS)` when the
++community `nanoarrow` DuckDB extension can be loaded, otherwise Arrow
++record-batch streaming through `arrow::write_ipc_stream()`, otherwise
++`COPY ... (FORMAT PARQUET)`. With `data_transport = "file"` that file is
++written into `data_dir` and the node carries a relative `__arrow_url` (or
++`__parquet_url`); with `"inline"` its bytes are base64-encoded into the
++widget as `__arrow` (or `__parquet`). Either way the node records the
++method in `__export_method` (`"copy_arrows"`, `"record_batch_stream"` or
++`"copy_parquet"`). Extensions are never installed on a user-supplied
++`con`; only `LOAD nanoarrow` is attempted.
++
++In the browser, standard layers such as `ScatterplotLayer` bind such a
++table as binary attributes rather than row objects when `getPosition`,
++`getFillColor` and `getRadius` are plain column references, for example
++`"@@=[x, y]"`, `"@@=[x, y, 0]"`, `"@@=[r, g, b]"` and `"@@=radius"`
++(or `list(fields = c("x", "y"))`). Constant colours and radii stay plain
++props. Any other accessor that references row fields makes the layer fall
++back to row objects, with a console warning naming the accessor.
+ }
+ \examples{
+ if (interactive()) {
+diff -ruN base/tests/js/attachment-transport-browser.cjs new/tests/js/attachment-transport-browser.cjs
+--- a/tests/js/attachment-transport-browser.cjs	1969-12-31 19:00:00
++++ b/tests/js/attachment-transport-browser.cjs	2026-09-16 21:42:52
+@@ -0,0 +1,178 @@
++// The RStudio Viewer / saveWidget scenario: the DuckDB export is written into
++// a data_dir that is NOT the directory the page is saved into, and that
++// directory is deleted before the page is served. The widget must still find
++// its data through the html dependency attachment. Set RDECKGL_LIB to reuse an
++// installed library, PLAYWRIGHT_DIR to point at a directory whose node_modules
++// has playwright, and RSCRIPT to override the R binary.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const http = require('node:http');
++const os = require('node:os');
++const path = require('node:path');
++const {spawnSync} = require('node:child_process');
++const root = path.resolve(__dirname, '../..');
++
++function resolvePlaywright() {
++  const paths = [process.env.PLAYWRIGHT_DIR, root,
++    path.resolve(root, '../../DBviz/geometry-benchmark-repro')].filter(Boolean);
++  try {
++    return require(require.resolve('playwright', {paths}));
++  } catch (err) {
++    return null;
++  }
++}
++
++const playwright = resolvePlaywright();
++if (!playwright) {
++  console.log('SKIP attachment-transport-browser: Playwright cannot be resolved; set PLAYWRIGHT_DIR');
++  process.exit(0);
++}
++
++const rscript = process.env.RSCRIPT || '/usr/local/bin/Rscript';
++const rBinary = path.join(path.dirname(rscript), 'R');
++const work = fs.mkdtempSync(path.join(os.tmpdir(), 'rdeckgl-attachment-'));
++const rows = 20000;
++
++function run(command, args, options = {}) {
++  const result = spawnSync(command, args, {encoding: 'utf8', ...options});
++  if (result.status !== 0) {
++    throw new Error(`${command} ${args.join(' ')} failed:\n${result.stdout}\n${result.stderr}`);
++  }
++  return result;
++}
++
++let lib = process.env.RDECKGL_LIB;
++if (!lib) {
++  lib = path.join(work, 'lib');
++  fs.mkdirSync(lib);
++  console.log('Installing rDeckgl into ' + lib);
++  run(rBinary, ['CMD', 'INSTALL', '--no-docs', '--no-multiarch', '--library=' + lib, root]);
++}
++
++// Two pages: one saved with saveWidget(selfcontained = FALSE), one printed the
++// way the RStudio Viewer prints a widget (htmltools::save_html + libdir).
++const script = `
++.libPaths(c(${JSON.stringify(lib)}, .libPaths()))
++library(rDeckgl)
++work <- ${JSON.stringify(work)}
++data_dir <- file.path(work, "exported-data")
++dir.create(data_dir)
++con <- DBI::dbConnect(duckdb::duckdb(), dbdir = file.path(work, "points.duckdb"))
++DBI::dbExecute(con, paste(
++  "CREATE TABLE points AS SELECT i AS id,",
++  "((i * 7919) % 1000)::DOUBLE + 0.125 AS x, ((i * 104729) % 1000)::DOUBLE + 0.375 AS y,",
++  "((i * 37) % 256)::INTEGER AS r, ((i * 91) % 256)::INTEGER AS g, ((i * 53) % 256)::INTEGER AS b,",
++  "(2 + i % 3)::DOUBLE AS radius FROM range(${rows}) t(i)"))
++spec <- list(
++  views = list(list(\`@@type\` = "OrthographicView", controller = TRUE)),
++  initialViewState = list(target = c(500, 500, 0), zoom = -1),
++  layers = list(list(
++    \`@@type\` = "ScatterplotLayer", id = "points",
++    data = list(type = "duckdb", format = "arrow",
++                query = "SELECT id, x, y, r, g, b, radius FROM points ORDER BY id"),
++    getPosition = "@@=[x, y]", getFillColor = "@@=[r, g, b]",
++    getRadius = "@@=radius", radiusUnits = "pixels")))
++w <- deckgl(spec, con = con, data_transport = "file", data_dir = data_dir)
++saved <- file.path(work, "saved"); dir.create(saved)
++htmlwidgets::saveWidget(w, file.path(saved, "index.html"), selfcontained = FALSE)
++viewer <- file.path(work, "viewer"); dir.create(viewer)
++htmltools::save_html(htmltools::as.tags(w), file = file.path(viewer, "index.html"), libdir = "lib")
++node <- w$x$spec$layers[[1]]$data
++jsonlite::write_json(list(node = node), file.path(work, "expected.json"), auto_unbox = TRUE, digits = NA)
++DBI::dbDisconnect(con, shutdown = TRUE)
++`;
++fs.writeFileSync(path.join(work, 'export.R'), script);
++console.log('Exporting ' + rows + ' points with R');
++run(rscript, [path.join(work, 'export.R')]);
++
++const expected = JSON.parse(fs.readFileSync(path.join(work, 'expected.json'), 'utf8'));
++const dataFile = expected.node.__arrow_url || expected.node.__parquet_url;
++assert(dataFile, 'data node must reference an exported file');
++
++// The page directories must already hold the data file inside their dependency
++// directory, and nothing beside the HTML.
++for (const dir of ['saved', 'viewer']) {
++  const base = path.join(work, dir);
++  assert(!fs.existsSync(path.join(base, dataFile)), dir + ': data file must not sit beside index.html');
++  const found = run('find', [base, '-name', dataFile]).stdout.trim().split('\n').filter(Boolean);
++  assert.equal(found.length, 1, dir + ': exactly one copy of the data file in the dependency directory');
++  console.log(dir + ': ' + path.relative(base, found[0]));
++}
++// Delete data_dir: the pages must not depend on it any more.
++fs.rmSync(path.join(work, 'exported-data'), {recursive: true, force: true});
++
++const mime = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
++  '.wasm': 'application/wasm', '.json': 'application/json',
++  '.arrows': 'application/vnd.apache.arrow.stream', '.parquet': 'application/octet-stream'};
++
++function serve(dirName) {
++  const base = path.join(work, dirName);
++  return http.createServer((req, res) => {
++    const file = path.resolve(base, '.' + decodeURIComponent(new URL(req.url, 'http://localhost').pathname));
++    if (!file.startsWith(base + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
++      res.writeHead(404);
++      res.end();
++      return;
++    }
++    res.setHeader('Content-Type', mime[path.extname(file)] || 'application/octet-stream');
++    res.end(fs.readFileSync(file));
++  });
++}
++
++async function check(browser, dirName) {
++  const server = serve(dirName);
++  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
++  try {
++    const page = await browser.newPage({viewport: {width: 800, height: 600}});
++    const errors = [];
++    page.on('pageerror', e => errors.push(String(e)));
++    page.on('requestfailed', r => errors.push(r.url() + ': ' + (r.failure() || {}).errorText));
++    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
++    await page.goto(`http://127.0.0.1:${server.address().port}/index.html`, {waitUntil: 'load', timeout: 120000});
++    await page.waitForFunction(n => {
++      const el = [...document.querySelectorAll('div')].find(d => d.__deckInstance);
++      const layer = el && el.__deckInstance.props.layers[0];
++      return Boolean(layer && layer.isLoaded && layer.getNumInstances() === n);
++    }, rows, {timeout: 120000});
++    const state = await page.evaluate(() => {
++      const el = [...document.querySelectorAll('div')].find(d => d.__deckInstance);
++      const layer = el.__deckInstance.props.layers[0];
++      const data = layer.props.data;
++      return {
++        instances: layer.getNumInstances(),
++        binary: Boolean(data && data.attributes),
++        attachments: [...document.querySelectorAll('link[rel="attachment"]')].map(l => l.getAttribute('href'))
++      };
++    });
++    assert.equal(state.instances, rows, dirName + ': rendered rows');
++    assert(state.binary, dirName + ': rows must be bound as binary attributes');
++    // The page also carries the parquet-wasm attachments of the deck.gl bundle.
++    const dataLinks = state.attachments.filter(href => href.endsWith('/' + dataFile));
++    assert.equal(dataLinks.length, 1, dirName + ': one attachment link for the data file');
++    assert(dataLinks[0].includes('deckgl-data-'), dirName + ': attachment sits in the widget data dependency');
++    assert.deepEqual(errors, [], dirName + ': browser errors');
++    console.log('PASS ' + dirName + ': ' + rows + ' rows via ' + dataLinks[0]);
++    await page.close();
++  } finally {
++    server.close();
++  }
++}
++
++async function main() {
++  const browser = await playwright.chromium.launch({
++    headless: true,
++    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
++  });
++  try {
++    await check(browser, 'saved');
++    await check(browser, 'viewer');
++  } finally {
++    await browser.close();
++    if (!process.env.RDECKGL_KEEP) fs.rmSync(work, {recursive: true, force: true});
++  }
++}
++
++main().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
+diff -ruN base/tests/js/scatter-binary-browser.cjs new/tests/js/scatter-binary-browser.cjs
+--- a/tests/js/scatter-binary-browser.cjs	1969-12-31 19:00:00
++++ b/tests/js/scatter-binary-browser.cjs	2026-09-16 21:42:52
+@@ -0,0 +1,184 @@
++// End to end: R exports 100,000 DuckDB points with file transport, the saved
++// widget is served over HTTP, and headless Chromium must bind the table as
++// binary attributes and draw it. Set RDECKGL_LIB to reuse an installed
++// library, PLAYWRIGHT_DIR to point at a directory whose node_modules has
++// playwright, and RSCRIPT to override the R binary.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const http = require('node:http');
++const os = require('node:os');
++const path = require('node:path');
++const {spawnSync} = require('node:child_process');
++const root = path.resolve(__dirname, '../..');
++
++function resolvePlaywright() {
++  const paths = [process.env.PLAYWRIGHT_DIR, root,
++    path.resolve(root, '../../DBviz/geometry-benchmark-repro')].filter(Boolean);
++  try {
++    return require(require.resolve('playwright', {paths}));
++  } catch (err) {
++    return null;
++  }
++}
++
++const playwright = resolvePlaywright();
++if (!playwright) {
++  console.log('SKIP scatter-binary-browser: Playwright cannot be resolved; set PLAYWRIGHT_DIR to a directory whose node_modules contains it');
++  process.exit(0);
++}
++
++const rscript = process.env.RSCRIPT || '/usr/local/bin/Rscript';
++const rBinary = path.join(path.dirname(rscript), 'R');
++const work = fs.mkdtempSync(path.join(os.tmpdir(), 'rdeckgl-browser-'));
++const exportDir = path.join(work, 'export');
++const rows = 100000;
++const probes = [0, 50000, rows - 1];
++
++function run(command, args, options = {}) {
++  const result = spawnSync(command, args, {encoding: 'utf8', ...options});
++  if (result.status !== 0) {
++    throw new Error(`${command} ${args.join(' ')} failed:\n${result.stdout}\n${result.stderr}`);
++  }
++  return result;
++}
++
++let lib = process.env.RDECKGL_LIB;
++if (!lib) {
++  lib = path.join(work, 'lib');
++  fs.mkdirSync(lib);
++  console.log('Installing rDeckgl into ' + lib);
++  run(rBinary, ['CMD', 'INSTALL', '--no-docs', '--no-multiarch', '--library=' + lib, root]);
++}
++
++const script = `
++.libPaths(c(${JSON.stringify(lib)}, .libPaths()))
++library(rDeckgl)
++export_dir <- ${JSON.stringify(exportDir)}
++dir.create(export_dir)
++con <- DBI::dbConnect(duckdb::duckdb(), dbdir = file.path(${JSON.stringify(work)}, "points.duckdb"))
++DBI::dbExecute(con, paste(
++  "CREATE TABLE points AS SELECT i AS id,",
++  "((i * 7919) % 1000)::DOUBLE + 0.125 AS x, ((i * 104729) % 1000)::DOUBLE + 0.375 AS y,",
++  "((i * 37) % 256)::INTEGER AS r, ((i * 91) % 256)::INTEGER AS g, ((i * 53) % 256)::INTEGER AS b,",
++  "(2 + i % 3)::DOUBLE AS radius FROM range(${rows}) t(i)"))
++spec <- list(
++  views = list(list(\`@@type\` = "OrthographicView", controller = TRUE)),
++  initialViewState = list(target = c(500, 500, 0), zoom = -1),
++  layers = list(list(
++    \`@@type\` = "ScatterplotLayer", id = "points",
++    data = list(type = "duckdb", format = "arrow",
++                query = "SELECT id, x, y, r, g, b, radius FROM points ORDER BY id"),
++    getPosition = "@@=[x, y]", getFillColor = "@@=[r, g, b]",
++    getRadius = "@@=radius", radiusUnits = "pixels")))
++w <- deckgl(spec, con = con, data_transport = "file", data_dir = export_dir)
++htmlwidgets::saveWidget(w, file.path(export_dir, "index.html"), selfcontained = FALSE)
++node <- w$x$spec$layers[[1]]$data
++expected <- DBI::dbGetQuery(con, sprintf(
++  "SELECT id, x, y, r, g, b, radius FROM points WHERE id IN (%s) ORDER BY id",
++  paste(c(${probes.join(', ')}), collapse = ", ")))
++jsonlite::write_json(list(node = node, expected = expected),
++  file.path(export_dir, "expected.json"), auto_unbox = TRUE, digits = NA)
++DBI::dbDisconnect(con, shutdown = TRUE)
++`;
++fs.writeFileSync(path.join(work, 'export.R'), script);
++console.log('Exporting ' + rows + ' points with R');
++run(rscript, [path.join(work, 'export.R')]);
++
++const expected = JSON.parse(fs.readFileSync(path.join(exportDir, 'expected.json'), 'utf8'));
++const dataFile = expected.node.__arrow_url || expected.node.__parquet_url;
++assert(dataFile, 'data node must reference an exported file');
++assert(['copy_arrows', 'record_batch_stream', 'copy_parquet'].includes(expected.node.__export_method));
++assert(fs.existsSync(path.join(exportDir, dataFile)), 'exported data file must sit beside index.html');
++console.log('Export method ' + expected.node.__export_method + ' wrote ' + dataFile +
++  ' (' + fs.statSync(path.join(exportDir, dataFile)).size + ' bytes)');
++
++const mime = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
++  '.wasm': 'application/wasm', '.json': 'application/json',
++  '.arrows': 'application/vnd.apache.arrow.stream', '.parquet': 'application/octet-stream'};
++const server = http.createServer((req, res) => {
++  const file = path.resolve(exportDir, '.' + decodeURIComponent(new URL(req.url, 'http://localhost').pathname));
++  if (!file.startsWith(exportDir + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
++    res.writeHead(404);
++    res.end();
++    return;
++  }
++  res.setHeader('Content-Type', mime[path.extname(file)] || 'application/octet-stream');
++  res.end(fs.readFileSync(file));
++});
++
++async function main() {
++  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
++  const browser = await playwright.chromium.launch({
++    headless: true,
++    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
++  });
++  try {
++    const page = await browser.newPage({viewport: {width: 1000, height: 800}});
++    const errors = [];
++    page.on('pageerror', e => errors.push(String(e)));
++    page.on('requestfailed', r => errors.push(r.url() + ': ' + (r.failure() || {}).errorText));
++    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
++    await page.goto(`http://127.0.0.1:${server.address().port}/index.html`, {waitUntil: 'load', timeout: 120000});
++    await page.waitForFunction(n => {
++      const el = [...document.querySelectorAll('div')].find(d => d.__deckInstance);
++      const layer = el && el.__deckInstance.props.layers[0];
++      return Boolean(layer && layer.isLoaded && layer.getNumInstances() === n);
++    }, rows, {timeout: 120000});
++    // Points are drawn after the attributes upload; poll the drawing buffer,
++    // which luma.gl keeps (preserveDrawingBuffer) between frames.
++    await page.waitForFunction(() => {
++      const el = [...document.querySelectorAll('div')].find(d => d.__deckInstance);
++      const gl = el.querySelector('canvas').getContext('webgl2');
++      const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
++      gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
++      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] === 255) return true;
++      return false;
++    }, null, {timeout: 60000, polling: 250});
++    const state = await page.evaluate(probes => {
++      const el = [...document.querySelectorAll('div')].find(d => d.__deckInstance);
++      const layer = el.__deckInstance.props.layers[0];
++      const data = layer.props.data;
++      const positions = data.attributes.getPosition.value;
++      const gl = el.querySelector('canvas').getContext('webgl2');
++      const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
++      gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
++      let opaque = 0;
++      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] === 255) opaque++;
++      return {
++        instances: layer.getNumInstances(), dataLength: data.length,
++        attributes: Object.keys(data.attributes), positionLength: positions.length,
++        typedArray: positions.constructor.name,
++        sampled: probes.map(i => [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]]),
++        color: probes.map(i => Array.from(data.attributes.getFillColor.value.subarray(i * 4, i * 4 + 4))),
++        radius: probes.map(i => data.attributes.getRadius.value[i]),
++        opaque, total: pixels.length / 4, layerType: layer.constructor.layerName
++      };
++    }, probes);
++    assert.equal(state.layerType, 'ScatterplotLayer');
++    assert.equal(state.instances, rows, 'getNumInstances');
++    assert.equal(state.dataLength, rows, 'props.data.length');
++    assert.deepEqual(state.attributes, ['getPosition', 'getFillColor', 'getRadius']);
++    assert.equal(state.typedArray, 'Float32Array');
++    assert.equal(state.positionLength, rows * 3);
++    expected.expected.forEach((row, k) => {
++      assert.equal(row.id, probes[k]);
++      assert(state.sampled[k].every(Number.isFinite), 'finite position at ' + row.id);
++      assert.deepEqual(state.sampled[k], [Math.fround(row.x), Math.fround(row.y), 0], 'position of row ' + row.id);
++      assert.deepEqual(state.color[k], [row.r, row.g, row.b, 255], 'colour of row ' + row.id);
++      assert.equal(state.radius[k], Math.fround(row.radius), 'radius of row ' + row.id);
++    });
++    assert(state.opaque > 0, 'canvas must contain opaque pixels');
++    assert.deepEqual(errors, [], 'browser errors');
++    console.log('PASS ' + rows + ' points bound as binary attributes via ' + expected.node.__export_method +
++      '; ' + state.opaque + ' of ' + state.total + ' pixels opaque; browser ' + browser.version());
++  } finally {
++    await browser.close();
++    server.close();
++    if (!process.env.RDECKGL_KEEP) fs.rmSync(work, {recursive: true, force: true});
++  }
++}
++
++main().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
+diff -ruN base/tests/js/scatter-binary.cjs new/tests/js/scatter-binary.cjs
+--- a/tests/js/scatter-binary.cjs	1969-12-31 19:00:00
++++ b/tests/js/scatter-binary.cjs	2026-09-16 21:42:52
+@@ -0,0 +1,190 @@
++// Binary attribute conversion for standard layers fed by Arrow tables with
++// several record batches. Uses the shipped Arrow runtime and the actual
++// private conversion function from the widget binding.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const root = path.resolve(__dirname, '../..');
++const {arrow: a} = require(path.join(root, 'inst/htmlwidgets/lib/deckgl/deckgl-bundle.js'));
++const binding = fs.readFileSync(path.join(root, 'inst/htmlwidgets/deckgl.js'), 'utf8');
++const start = binding.indexOf('  function arrowTableToBinaryAttributes(');
++const end = binding.indexOf('\n  // Load binary payloads', start);
++assert(start >= 0 && end > start);
++const warnings = [];
++const convert = vm.runInNewContext('(' + binding.slice(start, end).trim() + ')', {
++  console: {log() {}, warn(message) { warnings.push(message); }, error() {}},
++  Uint8Array, Float32Array, Float64Array, Int32Array, BigInt64Array
++});
++
++// Three batches of 2048 + 2048 + 904 rows, as DuckDB emits them.
++const sizes = [2048, 2048, 904];
++let offset = 0;
++const batches = sizes.map(n => {
++  const rows = Array.from({length: n}, (_, j) => offset + j);
++  offset += n;
++  const batch = a.tableFromArrays({
++    x: Float64Array.from(rows, i => i * 0.5),
++    y: Float64Array.from(rows, i => -i),
++    r: Int32Array.from(rows, i => i % 256),
++    g: Int32Array.from(rows, i => (i * 7) % 256),
++    b: Int32Array.from(rows, i => 3),
++    radius: Float64Array.from(rows, i => i + 0.25),
++    id: BigInt64Array.from(rows, i => BigInt(i))
++  });
++  return batch;
++});
++const table = batches[0].concat(batches[1], batches[2]);
++const n = table.numRows;
++assert.equal(n, 5000);
++assert.equal(table.getChild('x').data.length, 3, 'table must keep three record batches');
++
++const probes = [0, 2047, 2048, 2500, 4095, 4096, n - 1];
++function checkPositions(result, z, label) {
++  assert(result.binary, label + ': expected binary attributes');
++  assert.equal(result.binary.length, n, label + ': length');
++  const position = result.binary.attributes.getPosition;
++  assert.equal(position.size, 3, label + ': position size');
++  assert(position.value instanceof Float32Array, label + ': position typed array');
++  assert.equal(position.value.length, n * 3, label + ': position length');
++  for (const i of probes) {
++    assert.equal(position.value[i * 3], Math.fround(i * 0.5), label + ': x at ' + i);
++    assert.equal(position.value[i * 3 + 1], Math.fround(-i), label + ': y at ' + i);
++    assert.equal(position.value[i * 3 + 2], z, label + ': z at ' + i);
++  }
++}
++
++// String accessors with whitespace variations, colour without alpha, radius column.
++const full = convert(table, {
++  '@@type': 'ScatterplotLayer', id: 'pts', data: {__arrow_url: 'x.arrows'},
++  getPosition: '@@=[ x ,y]', getFillColor: '@@=[r, g, b]', getRadius: '@@=radius',
++  radiusUnits: 'pixels', pickable: true
++});
++checkPositions(full, 0, 'strings');
++const color = full.binary.attributes.getFillColor;
++assert.equal(color.size, 4);
++assert(color.value instanceof Uint8Array);
++assert.equal(color.value.length, n * 4);
++for (const i of probes) {
++  assert.deepEqual(Array.from(color.value.subarray(i * 4, i * 4 + 4)), [i % 256, (i * 7) % 256, 3, 255], 'colour at ' + i);
++}
++const radius = full.binary.attributes.getRadius;
++assert.equal(radius.size, 1);
++assert(radius.value instanceof Float32Array);
++assert.equal(radius.value.length, n);
++for (const i of probes) assert.equal(radius.value[i], Math.fround(i + 0.25), 'radius at ' + i);
++assert.equal(warnings.length, 0, 'no fallback warnings: ' + warnings.join(' | '));
++console.log('PASS string accessors across ' + sizes.length + ' batches (' + n + ' rows)');
++
++// Constant z as a literal third element; constant colour and radius stay plain props.
++const constantZ = convert(table, {
++  '@@type': 'ScatterplotLayer', id: 'z', getPosition: '@@=[x,y,7.5]',
++  getFillColor: [255, 0, 0], getRadius: 4
++});
++checkPositions(constantZ, 7.5, 'constant z');
++assert.deepEqual(Object.keys(constantZ.binary.attributes), ['getPosition']);
++console.log('PASS constant z and constant colour/radius props');
++
++// {fields: [...]} form, including four colour channels and a BigInt column.
++const fields = convert(table, {
++  '@@type': 'ScatterplotLayer', id: 'f', getPosition: {fields: ['x', 'y']},
++  getFillColor: {fields: ['r', 'g', 'b', 'id']}, getRadius: {fields: ['radius']}
++});
++checkPositions(fields, 0, 'fields');
++for (const i of probes) {
++  assert.deepEqual(Array.from(fields.binary.attributes.getFillColor.value.subarray(i * 4, i * 4 + 4)),
++    [i % 256, (i * 7) % 256, 3, i % 256], 'fields colour at ' + i);
++  assert.equal(fields.binary.attributes.getRadius.value[i], Math.fround(i + 0.25));
++}
++assert.equal(warnings.length, 0);
++console.log('PASS {fields: [...]} accessors');
++
++// Any other row-referencing accessor forces row objects and one warning.
++const fallback = convert(table, {
++  '@@type': 'ScatterplotLayer', id: 'rows', getPosition: '@@=[x, y]', getLineColor: '@@=[r, g, b]'
++});
++assert(!fallback.binary && Array.isArray(fallback.rows));
++assert.equal(fallback.rows.length, n);
++// Spread into this realm: vm objects carry the sandbox's Object prototype.
++assert.deepEqual({...fallback.rows[4096]}, {x: 2048, y: -4096, r: 0, g: (4096 * 7) % 256, b: 3, radius: 4096.25, id: 4096});
++assert.equal(warnings.length, 1);
++assert.match(warnings[0], /getLineColor/);
++console.log('PASS row-object fallback names the accessor');
++
++// Expressions and missing columns also fall back rather than rendering nothing.
++for (const spec of [
++  {id: 'expr', getPosition: '@@=[x * 2, y]'},
++  {id: 'missing', getPosition: '@@=[x, nope]'},
++  {id: 'none', getFillColor: '@@=[r, g, b]'}
++]) {
++  const result = convert(table, spec);
++  assert(Array.isArray(result.rows) && result.rows.length === n, spec.id + ': rows fallback');
++}
++assert.equal(warnings.length, 4);
++console.log('PASS unsupported accessors fall back to rows');
++
++// A NULL in a bound column must not be read from the raw values buffer: the
++// converter refuses binary binding and the row fallback keeps the null.
++const nullable = a.tableFromArrays({
++  x: Float64Array.from({length: 8}, (_, i) => i),
++  y: Float64Array.from({length: 8}, (_, i) => -i),
++  r: Int32Array.from({length: 8}, () => 10),
++  g: Int32Array.from({length: 8}, () => 20),
++  b: Int32Array.from({length: 8}, () => 30),
++  radius: Float64Array.from({length: 8}, () => 1)
++});
++const withNull = a.tableFromIPC(a.tableToIPC(new a.Table({
++  x: a.vectorFromArray([0, null, 2, 3, 4, 5, 6, 7], new a.Float64()),
++  y: nullable.getChild('y'),
++  r: nullable.getChild('r'),
++  g: nullable.getChild('g'),
++  b: nullable.getChild('b'),
++  radius: nullable.getChild('radius')
++}), 'stream'));
++assert(Number(withNull.getChild('x').nullCount) > 0, 'fixture must carry a null');
++const before = warnings.length;
++const nullResult = convert(withNull, {
++  '@@type': 'ScatterplotLayer', id: 'nulls',
++  getPosition: '@@=[x, y]', getFillColor: '@@=[r, g, b]', getRadius: '@@=radius'
++});
++assert(!nullResult.binary, 'a null column must not be bound as binary attributes');
++assert.equal(nullResult.rows.length, 8);
++assert.equal(nullResult.rows[1].x, null, 'the row fallback keeps the null');
++assert.equal(nullResult.rows[2].x, 2);
++assert.equal(warnings.length, before + 1);
++assert.match(warnings[before], /NULL/);
++console.log('PASS NULL columns fall back to rows and stay null');
++
++// DuckDB returns DECIMAL for ordinary aggregates over integers. Arrow stores
++// those as multi-word objects, which deck.gl cannot use as a number. The
++// converter must refuse to bind such a column, and the row fallback must still
++// yield finite numbers rather than raw Arrow objects.
++const decimalWords = new Uint32Array(4 * 4);
++for (let i = 0; i < 4; i++) decimalWords[i * 4] = (i + 1) * 15;
++const decimalVector = new a.Vector([a.makeData({
++  type: new a.Decimal(1, 18, 128), data: decimalWords, length: 4, nullCount: 0
++})]);
++const decimalTable = new a.Table({
++  x: a.vectorFromArray(Float64Array.from([0, 1, 2, 3])),
++  y: a.vectorFromArray(Float64Array.from([0, -1, -2, -3])),
++  r: a.vectorFromArray(Int32Array.from([10, 10, 10, 10])),
++  g: a.vectorFromArray(Int32Array.from([20, 20, 20, 20])),
++  b: a.vectorFromArray(Int32Array.from([30, 30, 30, 30])),
++  radius: decimalVector
++});
++assert.match(String(decimalTable.getChild('radius').type), /Decimal/, 'fixture must carry a DECIMAL column');
++assert.equal(typeof decimalTable.getChild('radius').get(0), 'object', 'DECIMAL values are Arrow objects');
++const beforeDecimal = warnings.length;
++const decimalResult = convert(decimalTable, {
++  '@@type': 'ScatterplotLayer', id: 'decimals',
++  getPosition: '@@=[x, y]', getFillColor: '@@=[r, g, b]', getRadius: '@@=radius'
++});
++assert(!decimalResult.binary, 'a DECIMAL column must not be bound as a binary attribute');
++assert.equal(decimalResult.rows.length, 4);
++for (const row of decimalResult.rows) {
++  assert(row.radius === null || Number.isFinite(row.radius),
++    'radius must be a finite number or null, got ' + String(row.radius) + ' (' + typeof row.radius + ')');
++  assert.notEqual(typeof row.radius, 'object', 'radius must not be a raw Arrow object');
++}
++assert(warnings.length > beforeDecimal, 'the DECIMAL column must produce a warning');
++console.log('PASS DECIMAL columns reach the layer as numbers, never Arrow objects');
+diff -ruN base/tests/testthat/test-file-transport.R new/tests/testthat/test-file-transport.R
+--- a/tests/testthat/test-file-transport.R	1969-12-31 19:00:00
++++ b/tests/testthat/test-file-transport.R	2026-09-16 21:42:52
+@@ -0,0 +1,243 @@
++arrow_test_connection <- function() {
++  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
++  DBI::dbExecute(con, paste(
++    "CREATE TABLE points AS",
++    "SELECT i AS id, (i % 100)::DOUBLE AS x, (i // 100)::DOUBLE AS y,",
++    "(i % 256)::INTEGER AS r, ((i * 7) % 256)::INTEGER AS g, 3::INTEGER AS b,",
++    "(1 + i % 5)::DOUBLE AS radius FROM range(4500) t(i)"))
++  con
++}
++
++arrow_test_spec <- function(format = "arrow") {
++  list(layers = list(list(
++    `@@type` = "ScatterplotLayer", id = "points",
++    data = list(type = "duckdb", format = format,
++                query = "SELECT id, x, y, r, g, b, radius FROM points ORDER BY id"),
++    getPosition = "@@=[x, y]", getFillColor = "@@=[r, g, b]",
++    getRadius = "@@=radius")))
++}
++
++export_methods <- c("copy_arrows", "record_batch_stream", "copy_parquet")
++
++new_test_dir <- function() {
++  path <- tempfile("rdeckgl_transport_")
++  dir.create(path)
++  path
++}
++
++payload_rows <- function(node) {
++  if (!is.null(node$`__arrow`)) {
++    bytes <- base64enc::base64decode(node$`__arrow`)
++    return(arrow::read_ipc_stream(bytes, as_data_frame = FALSE)$num_rows)
++  }
++  bytes <- base64enc::base64decode(node$`__parquet`)
++  arrow::read_parquet(arrow::BufferReader$create(bytes), as_data_frame = FALSE)$num_rows
++}
++
++test_that("file transport writes one DuckDB-exported data file into data_dir", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  data_dir <- new_test_dir()
++  w <- deckgl(arrow_test_spec(), con = con, data_transport = "file", data_dir = data_dir)
++  node <- w$x$spec$layers[[1]]$data
++  files <- list.files(data_dir)
++  expect_length(files, 1L)
++  expect_true(node$`__export_method` %in% export_methods)
++  url <- if (!is.null(node$`__arrow_url`)) node$`__arrow_url` else node$`__parquet_url`
++  expect_identical(url, files)
++  expect_match(url, "^deckgl_arrow_[0-9a-f]{8}\\.(arrows|parquet)$")
++  path <- file.path(data_dir, url)
++  rows <- if (!is.null(node$`__arrow_url`)) {
++    expect_identical(node$`__arrow_format`, "stream")
++    arrow::read_ipc_stream(path, as_data_frame = FALSE)$num_rows
++  } else {
++    arrow::read_parquet(path, as_data_frame = FALSE)$num_rows
++  }
++  expect_identical(rows, 4500L)
++  expect_null(node$`__arrow`)
++  expect_null(node$`__parquet`)
++})
++
++test_that("arrow exports never materialise rows in R", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  testthat::local_mocked_bindings(
++    dbGetQuery = function(...) stop("materialised"),
++    dbGetQueryArrow = function(...) stop("materialised"),
++    .package = "DBI")
++  expect_error(DBI::dbGetQuery(con, "SELECT 1"), "materialised")
++  data_dir <- new_test_dir()
++  for (transport in c("file", "inline")) {
++    node <- hydrate_deckgl_spec(arrow_test_spec(), con,
++      data_transport = transport, data_dir = data_dir)$layers[[1]]$data
++    expect_true(node$`__export_method` %in% export_methods, label = transport)
++  }
++  expect_length(list.files(data_dir), 1L)
++})
++
++test_that("inline arrow transport embeds a payload with every row", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  w <- deckgl(arrow_test_spec(), con = con)
++  node <- w$x$spec$layers[[1]]$data
++  expect_true(node$`__export_method` %in% export_methods)
++  expect_true(xor(is.character(node$`__arrow`), is.character(node$`__parquet`)))
++  if (!is.null(node$`__arrow`)) expect_identical(node$`__arrow_format`, "stream")
++  expect_identical(payload_rows(node), 4500L)
++  expect_null(node$`__arrow_url`)
++  expect_null(node$`__parquet_url`)
++  expect_length(list.files(tempdir(), pattern = "^deckgl_arrow_"), 0L)
++})
++
++test_that("the export ladder descends to record batches and then Parquet", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  db_execute <- DBI::dbExecute
++  refuse <- function(pattern) {
++    function(conn, statement, ...) {
++      if (grepl(pattern, statement)) stop("refused: ", pattern)
++      db_execute(conn, statement, ...)
++    }
++  }
++  testthat::local_mocked_bindings(dbExecute = refuse("FORMAT ARROWS"), .package = "DBI")
++  exported <- .deckgl_export_query_file(con, "SELECT x, y FROM points",
++    file.path(new_test_dir(), "ladder"))
++  expect_identical(exported$method, "record_batch_stream")
++  expect_identical(exported$format, "arrows")
++  expect_identical(arrow::read_ipc_stream(exported$path, as_data_frame = FALSE)$num_rows, 4500L)
++  node <- hydrate_deckgl_spec(arrow_test_spec(), con, data_transport = "inline")$layers[[1]]$data
++  expect_identical(node$`__export_method`, "record_batch_stream")
++  expect_identical(payload_rows(node), 4500L)
++
++  testthat::local_mocked_bindings(
++    duckdb_fetch_record_batch = function(...) stop("no record batches"),
++    .package = "duckdb")
++  exported <- .deckgl_export_query_file(con, "SELECT x, y FROM points",
++    file.path(new_test_dir(), "ladder"))
++  expect_identical(exported$method, "copy_parquet")
++  expect_identical(exported$format, "parquet")
++  expect_match(exported$path, "\\.parquet$")
++  expect_identical(arrow::read_parquet(exported$path, as_data_frame = FALSE)$num_rows, 4500L)
++  data_dir <- new_test_dir()
++  node <- hydrate_deckgl_spec(arrow_test_spec(), con,
++    data_transport = "file", data_dir = data_dir)$layers[[1]]$data
++  expect_identical(node$`__export_method`, "copy_parquet")
++  expect_identical(node$`__parquet_url`, list.files(data_dir))
++  expect_null(node$`__arrow_url`)
++  node <- hydrate_deckgl_spec(arrow_test_spec(), con, data_transport = "inline")$layers[[1]]$data
++  expect_identical(node$`__export_method`, "copy_parquet")
++  expect_identical(payload_rows(node), 4500L)
++
++  testthat::local_mocked_bindings(dbExecute = refuse("^COPY"), .package = "DBI")
++  stem <- file.path(new_test_dir(), "ladder")
++  expect_error(.deckgl_export_query_file(con, "SELECT x, y FROM points", stem),
++    "Failed to export the DuckDB query result.*copy_parquet: refused")
++  expect_length(list.files(dirname(stem)), 0L)
++})
++
++test_that("invalid queries surface the DuckDB error from the final rung", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  expect_error(
++    hydrate_deckgl_spec(list(data = list(type = "duckdb", format = "arrow",
++      query = "SELECT nope FROM missing")), con, data_transport = "inline"),
++    "Failed to export.*copy_parquet:.*missing")
++})
++
++test_that("JSON data nodes keep the row path beside arrow nodes", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  spec <- arrow_test_spec()
++  spec$layers[[2]] <- list(`@@type` = "ScatterplotLayer", id = "rows",
++    data = list(type = "duckdb", query = "SELECT x, y FROM points ORDER BY id LIMIT 3"),
++    getPosition = "@@=[x, y]")
++  hydrated <- hydrate_deckgl_spec(spec, con, data_transport = "inline")
++  expect_true(hydrated$layers[[1]]$data$`__export_method` %in% export_methods)
++  rows <- hydrated$layers[[2]]$data
++  expect_true(attr(rows, "rdeckgl_json_rows"))
++  expect_identical(rows[[3]], list(x = 2, y = 0))
++})
++
++test_that("file transport ships the data file as a widget dependency attachment", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  data_dir <- new_test_dir()
++  w <- deckgl(arrow_test_spec(), con = con, data_transport = "file", data_dir = data_dir)
++  node <- w$x$spec$layers[[1]]$data
++  url <- if (!is.null(node$`__arrow_url`)) node$`__arrow_url` else node$`__parquet_url`
++
++  deps <- Filter(function(d) startsWith(d$name, "deckgl-data-"), w$dependencies)
++  expect_length(deps, 1L)
++  expect_identical(unname(deps[[1]]$attachment), url)
++  expect_identical(normalizePath(deps[[1]]$src$file), normalizePath(data_dir))
++
++  # saveWidget into a directory that is not data_dir must carry the file along.
++  out <- new_test_dir()
++  html <- file.path(out, "widget.html")
++  htmlwidgets::saveWidget(w, html, selfcontained = FALSE)
++  copied <- list.files(out, pattern = url, recursive = TRUE)
++  expect_length(copied, 1L)
++  expect_match(copied, "widget_files/deckgl-data-")
++  markup <- paste(readLines(html, warn = FALSE), collapse = "\n")
++  expect_match(markup, 'rel="attachment"')
++  expect_true(grepl(url, markup, fixed = TRUE))
++
++  # The RStudio Viewer path (htmltools::save_html) places it under libdir.
++  viewer <- new_test_dir()
++  htmltools::save_html(htmltools::as.tags(w), file = file.path(viewer, "index.html"), libdir = "lib")
++  expect_length(list.files(file.path(viewer, "lib"), pattern = url, recursive = TRUE), 1L)
++})
++
++test_that("a multi-statement query is refused before any rung runs", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  spec <- arrow_test_spec()
++  spec$layers[[1]]$data$query <- "SELECT x, y FROM points; DROP TABLE points"
++  expect_error(
++    deckgl(spec, con = con, data_transport = "file", data_dir = new_test_dir()),
++    "single SQL statement"
++  )
++  expect_true(DBI::dbExistsTable(con, "points"))
++  expect_identical(.deckgl_single_statement("SELECT 1 ;  "), "SELECT 1")
++})
++
++test_that("a NULL in a bound column falls back to row objects instead of buffer bytes", {
++  con <- arrow_test_connection()
++  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
++  spec <- arrow_test_spec()
++  spec$layers[[1]]$data$query <-
++    "SELECT id, CASE WHEN i % 500 = 0 THEN NULL ELSE x END AS x, y, r, g, b, radius FROM (SELECT *, id AS i FROM points) ORDER BY id"
++  data_dir <- new_test_dir()
++  w <- deckgl(spec, con = con, data_transport = "file", data_dir = data_dir)
++  node <- w$x$spec$layers[[1]]$data
++  url <- if (!is.null(node$`__arrow_url`)) node$`__arrow_url` else node$`__parquet_url`
++  path <- file.path(data_dir, url)
++  tbl <- if (!is.null(node$`__arrow_url`)) {
++    arrow::read_ipc_stream(path, as_data_frame = TRUE)
++  } else {
++    as.data.frame(arrow::read_parquet(path))
++  }
++  # The export itself keeps the NULLs; the browser-side guard is covered by
++  # tests/js/scatter-binary.cjs.
++  expect_true(any(is.na(tbl$x)))
++})
++
++test_that("a caller-supplied connection survives the Shiny session ending", {
++  con <- arrow_test_connection()
++  on.exit(try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE), add = TRUE)
++  ended <- list()
++  session <- structure(list(
++    userData = new.env(parent = emptyenv()),
++    input = list(),
++    onSessionEnded = function(callback) ended[[length(ended) + 1L]] <<- callback,
++    sendCustomMessage = function(...) invisible(NULL)
++  ), class = c("ShinySession", "list"))
++  testthat::local_mocked_bindings(getDefaultReactiveDomain = function() session, .package = "shiny")
++  testthat::local_mocked_bindings(observeEvent = function(...) invisible(NULL), .package = "shiny")
++  w <- deckgl(arrow_test_spec(), con = con, data_transport = "file", data_dir = new_test_dir())
++  expect_s3_class(w, "htmlwidget")
++  # Whatever the session registers must not close a connection it does not own.
++  for (callback in ended) try(callback(), silent = TRUE)
++  expect_true(DBI::dbIsValid(con))
++  expect_equal(DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM points")$n, 4500)
++})

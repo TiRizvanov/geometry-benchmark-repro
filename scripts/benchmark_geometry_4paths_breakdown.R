@@ -21,6 +21,23 @@ if (!requireNamespace("rDeckgl", quietly = TRUE)) {
   stop("Package 'rDeckgl' is required. Install it before running this script.")
 }
 
+# The shared helpers live in benchmarks/lib. Walk up from the script rather than
+# assuming a fixed depth, because the legacy scripts/ copies sit one level higher.
+find_lib_dir <- function(start) {
+  d <- start
+  for (i in seq_len(4L)) {
+    for (cand in c(file.path(d, "lib"), file.path(d, "benchmarks", "lib"))) {
+      if (file.exists(file.path(cand, "run_manifest.R"))) return(cand)
+    }
+    d <- dirname(d)
+  }
+  stop("cannot locate benchmarks/lib from ", start, call. = FALSE)
+}
+lib_dir <- find_lib_dir(dirname(normalizePath(sub("^--file=", "",
+  grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)[[1]]))))
+source(file.path(lib_dir, "run_manifest.R"))
+source(file.path(lib_dir, "query_counter.R"))
+
 args <- commandArgs(trailingOnly = TRUE)
 parse_arg <- function(flag, default) {
   key <- paste0("--", flag, "=")
@@ -41,6 +58,7 @@ browser_first_frame <- tolower(parse_arg("browser-first-frame", "false")) %in% c
 browser_timeout_ms <- as.integer(parse_arg("browser-timeout-ms", "60000"))
 browser_viewport_width <- as.integer(parse_arg("browser-width", "1280"))
 browser_viewport_height <- as.integer(parse_arg("browser-height", "800"))
+run_status <- parse_arg("status", "pilot")
 
 if (any(!is.finite(n_polygons)) || any(n_polygons <= 0)) {
   stop("Invalid --n argument. Use comma-separated positive integers.")
@@ -83,9 +101,28 @@ measure_ms <- function(expr) {
 }
 
 current_heap_mb <- function() {
-  # Avoid gc() — it can segfault when DuckDB/Arrow external pointers are live.
-  # Instead parse /proc or use Ncells/Vcells from .Internal if available.
-  NA_real_
+  # gc() can segfault while DuckDB/Arrow external pointers are live, so read the
+  # process RSS from the OS instead of R's own accounting. This also counts the
+  # Arrow and DuckDB allocations, which is what the geometry paths are made of.
+  rss_kb <- tryCatch(
+    suppressWarnings(as.numeric(system2(
+      "ps", c("-o", "rss=", "-p", Sys.getpid()), stdout = TRUE, stderr = FALSE
+    ))),
+    error = function(e) NA_real_
+  )
+  if (length(rss_kb) != 1L || !is.finite(rss_kb)) NA_real_ else rss_kb / 1024
+}
+
+# The geometry rows this approach materialized in R. payload_rows used to be the
+# source COUNT(*) for every approach, which made it a restatement of n_polygons
+# (POLY-07). decode_wkb_list() returns the number of geometries it decoded, so the
+# decode phase already carries the count; the GeoArrow paths decode browser-side
+# and R has no count to report.
+decoded_row_count <- function(decode) {
+  if (is.null(decode) || inherits(decode, "error")) return(NA_real_)
+  value <- decode$value
+  if (!is.numeric(value) || length(value) != 1L) return(NA_real_)
+  as.numeric(value)
 }
 
 memory_tracker_start <- function() {
@@ -460,8 +497,8 @@ measure_browser_first_frame <- function(widget, timeout_ms, viewport_width, view
   disabled <- list(
     ms = NA_real_,
     ok = FALSE,
-    detection = NA_character_,
-    error = "Browser timing disabled"
+    detection = "disabled",
+    error = NA_character_
   )
   if (!browser_first_frame) {
     return(disabled)
@@ -610,6 +647,8 @@ cat("replicates:", replicates, "\n")
 cat("browser_first_frame:", browser_first_frame, "\n")
 
 all_rows <- list()
+query_counter_start()
+on.exit(query_counter_stop(), add = TRUE)
 row_idx <- 0L
 
 for (n in n_polygons) {
@@ -641,6 +680,8 @@ for (n in n_polygons) {
 
     # (1) Direct query + custom decoder
     one_mem <- memory_tracker_start()
+    one_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
     one_fetch <- fetch_with_phases(con, q_direct)
     one_mem <- memory_tracker_sample(one_mem)
     one_decode <- measure_ms(function() decode_mixed_geometry(one_fetch$data$geometry))
@@ -651,6 +692,10 @@ for (n in n_polygons) {
       error = function(e) e
     )
     one_mem <- memory_tracker_sample(one_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    one_wall_ms <- (proc.time()[["elapsed"]] - one_wall0) * 1000
+    one_queries <- query_counter_value()
     one_browser <- if (!inherits(one_render, "error")) {
       measure_browser_first_frame(one_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -662,6 +707,8 @@ for (n in n_polygons) {
 
     # (2) ST_AsWKB + deckgl
     two_mem <- memory_tracker_start()
+    two_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
     two_fetch <- fetch_with_phases(con, q_wkb)
     two_mem <- memory_tracker_sample(two_mem)
     two_decode <- measure_ms(function() decode_wkb_list(two_fetch$data$geometry))
@@ -672,6 +719,10 @@ for (n in n_polygons) {
       error = function(e) e
     )
     two_mem <- memory_tracker_sample(two_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    two_wall_ms <- (proc.time()[["elapsed"]] - two_wall0) * 1000
+    two_queries <- query_counter_value()
     two_browser <- if (!inherits(two_render, "error")) {
       measure_browser_first_frame(two_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -683,6 +734,8 @@ for (n in n_polygons) {
 
     # (3) Arrow file + GeoArrow layer
     three_mem <- memory_tracker_start()
+    three_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
     arrow_file <- file.path(tempdir(), sprintf("geom4_break_%d_%d.arrow", n, rep_id))
     if (file.exists(arrow_file)) unlink(arrow_file, force = TRUE)
 
@@ -728,6 +781,10 @@ for (n in n_polygons) {
       NULL
     }
     three_mem <- memory_tracker_sample(three_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    three_wall_ms <- (proc.time()[["elapsed"]] - three_wall0) * 1000
+    three_queries <- query_counter_value()
     three_browser <- if (!is.null(three_render) && !inherits(three_render, "error")) {
       measure_browser_first_frame(three_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -738,6 +795,8 @@ for (n in n_polygons) {
 
     # (4) GeoParquet file + GeoArrow layer
     four_mem <- memory_tracker_start()
+    four_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
     parquet_file <- file.path(tempdir(), sprintf("geom4_break_%d_%d.parquet", n, rep_id))
     if (file.exists(parquet_file)) unlink(parquet_file, force = TRUE)
     four_export <- tryCatch(
@@ -784,6 +843,10 @@ for (n in n_polygons) {
       NULL
     }
     four_mem <- memory_tracker_sample(four_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    four_wall_ms <- (proc.time()[["elapsed"]] - four_wall0) * 1000
+    four_queries <- query_counter_value()
     four_browser <- if (!is.null(four_render) && !inherits(four_render, "error")) {
       measure_browser_first_frame(four_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -797,6 +860,8 @@ for (n in n_polygons) {
     # (5) GeoArrow WKB via ADBC (GEOMETRY column, natively tagged geoarrow.wkb in DuckDB 1.5+)
     q_geom_as_geom <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom AS geometry FROM polygons WHERE geom IS NOT NULL"
     five_mem <- memory_tracker_start()
+    five_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
 
     five_export <- tryCatch(
       measure_ms(function() {
@@ -838,6 +903,10 @@ for (n in n_polygons) {
       NULL
     }
     five_mem <- memory_tracker_sample(five_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    five_wall_ms <- (proc.time()[["elapsed"]] - five_wall0) * 1000
+    five_queries <- query_counter_value()
     five_browser <- if (!is.null(five_render) && !inherits(five_render, "error")) {
       measure_browser_first_frame(five_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -849,6 +918,8 @@ for (n in n_polygons) {
     # (6) GeoArrow Polygon2D via ADBC (true columnar geoarrow.polygon layout)
     q_polygon2d <- "SELECT CAST(poly_id AS VARCHAR) AS poly_id, geom::POLYGON_2D AS geometry FROM polygons WHERE geom IS NOT NULL"
     six_mem <- memory_tracker_start()
+    six_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
 
     six_export <- tryCatch(
       measure_ms(function() {
@@ -889,6 +960,10 @@ for (n in n_polygons) {
       NULL
     }
     six_mem <- memory_tracker_sample(six_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    six_wall_ms <- (proc.time()[["elapsed"]] - six_wall0) * 1000
+    six_queries <- query_counter_value()
     six_browser <- if (!is.null(six_render) && !inherits(six_render, "error")) {
       measure_browser_first_frame(six_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -899,6 +974,8 @@ for (n in n_polygons) {
 
     # (7) GeoArrow WKB direct — ADBC with ST_AsWKB (plain WKB via Arrow IPC, no geoarrow metadata)
     seven_mem <- memory_tracker_start()
+    seven_wall0 <- proc.time()[["elapsed"]]
+    query_counter_reset()
 
     seven_export <- tryCatch(
       measure_ms(function() {
@@ -939,6 +1016,10 @@ for (n in n_polygons) {
       NULL
     }
     seven_mem <- memory_tracker_sample(seven_mem)
+    # Close the measured span before the browser step: total_ms covers the
+    # R-side phases only, so the comparison has to cover the same work (POLY-05).
+    seven_wall_ms <- (proc.time()[["elapsed"]] - seven_wall0) * 1000
+    seven_queries <- query_counter_value()
     seven_browser <- if (!is.null(seven_render) && !inherits(seven_render, "error")) {
       measure_browser_first_frame(seven_render$value, browser_timeout_ms, browser_viewport_width, browser_viewport_height)
     } else {
@@ -968,7 +1049,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = one_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = one_mem_stats$mem_end_delta_mb,
         payload_bytes = as.numeric(one_payload_bytes),
-        payload_rows = n_rows_geom,
+        payload_rows = as.numeric(nrow(one_fetch$data)),
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = one_wall_ms,
+        query_executions = one_queries,
+        decode_runtime = "R",
+        render_consumes_r_decode = FALSE,
         ok = !inherits(one_render, "error"),
         error = dplyr::coalesce(
           if (inherits(one_render, "error")) conditionMessage(one_render) else NA_character_,
@@ -993,7 +1079,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = two_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = two_mem_stats$mem_end_delta_mb,
         payload_bytes = as.numeric(two_payload_bytes),
-        payload_rows = n_rows_geom,
+        payload_rows = as.numeric(nrow(two_fetch$data)),
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = two_wall_ms,
+        query_executions = two_queries,
+        decode_runtime = "R",
+        render_consumes_r_decode = FALSE,
         ok = !inherits(two_render, "error"),
         error = dplyr::coalesce(
           if (inherits(two_render, "error")) conditionMessage(two_render) else NA_character_,
@@ -1018,7 +1109,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = three_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = three_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(three_export, "error")) NA_real_ else as.numeric(three_export$value),
-        payload_rows = n_rows_geom,
+        payload_rows = decoded_row_count(three_decode),
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = three_wall_ms,
+        query_executions = three_queries,
+        decode_runtime = "R",
+        render_consumes_r_decode = FALSE,
         ok = !inherits(three_export, "error") && !is.null(three_render) && !inherits(three_render, "error"),
         error = dplyr::coalesce(
           if (inherits(three_export, "error")) conditionMessage(three_export) else NA_character_,
@@ -1044,7 +1140,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = four_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = four_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(four_export, "error")) NA_real_ else as.numeric(four_export$value),
-        payload_rows = n_rows_geom,
+        payload_rows = decoded_row_count(four_decode),
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = four_wall_ms,
+        query_executions = four_queries,
+        decode_runtime = "R",
+        render_consumes_r_decode = FALSE,
         ok = !inherits(four_export, "error") && !is.null(four_render) && !inherits(four_render, "error"),
         error = dplyr::coalesce(
           if (inherits(four_export, "error")) conditionMessage(four_export) else NA_character_,
@@ -1070,7 +1171,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = five_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = five_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(five_export, "error")) NA_real_ else as.numeric(length(five_export$value)),
-        payload_rows = n_rows_geom,
+        payload_rows = NA_real_,
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = five_wall_ms,
+        query_executions = five_queries,
+        decode_runtime = "browser",
+        render_consumes_r_decode = TRUE,
         ok = !inherits(five_export, "error") && !is.null(five_render) && !inherits(five_render, "error"),
         error = dplyr::coalesce(
           if (inherits(five_export, "error")) conditionMessage(five_export) else NA_character_,
@@ -1096,7 +1202,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = six_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = six_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(six_export, "error")) NA_real_ else as.numeric(length(six_export$value)),
-        payload_rows = n_rows_geom,
+        payload_rows = NA_real_,
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = six_wall_ms,
+        query_executions = six_queries,
+        decode_runtime = "browser",
+        render_consumes_r_decode = TRUE,
         ok = !inherits(six_export, "error") && !is.null(six_render) && !inherits(six_render, "error"),
         error = dplyr::coalesce(
           if (inherits(six_export, "error")) conditionMessage(six_export) else NA_character_,
@@ -1122,7 +1233,12 @@ for (n in n_polygons) {
         mem_peak_delta_mb = seven_mem_stats$mem_peak_delta_mb,
         mem_end_delta_mb = seven_mem_stats$mem_end_delta_mb,
         payload_bytes = if (inherits(seven_export, "error")) NA_real_ else as.numeric(length(seven_export$value)),
-        payload_rows = n_rows_geom,
+        payload_rows = NA_real_,
+        source_rows = as.numeric(n_rows_geom),
+        wall_ms = seven_wall_ms,
+        query_executions = seven_queries,
+        decode_runtime = "browser",
+        render_consumes_r_decode = TRUE,
         ok = !inherits(seven_export, "error") && !is.null(seven_render) && !inherits(seven_render, "error"),
         error = dplyr::coalesce(
           if (inherits(seven_export, "error")) conditionMessage(seven_export) else NA_character_,
@@ -1144,7 +1260,18 @@ for (n in n_polygons) {
 raw <- dplyr::bind_rows(all_rows) %>%
   mutate(
     total_ms = query_or_export_ms + transport_ms + decode_ms + dplyr::coalesce(render_ms, 0),
-    total_plus_first_frame_ms = total_ms + dplyr::coalesce(browser_first_frame_ms, 0)
+    # NA, not total_ms, when the browser frame was never observed: the field named
+    # for including the first frame used to equal the field that excludes it (NEW-04).
+    total_plus_first_frame_ms = dplyr::if_else(
+      is.na(browser_first_frame_ms), NA_real_, total_ms + browser_first_frame_ms
+    ),
+    # A row carrying an error is not a row the summary may average (NEW-06).
+    ok = ok & is.na(error),
+    # total_ms sums independently timed component probes; wall_ms is one measured
+    # span over the same work, so the two can be compared rather than conflated
+    # (POLY-05). They differ by whatever falls between the probes.
+    total_is_component_sum = TRUE,
+    total_wall_delta_ms = wall_ms - total_ms
   )
 
 raw_path <- file.path(out_dir, "geometry4_breakdown_raw.csv")
@@ -1155,6 +1282,11 @@ summary_ci <- raw %>%
   group_by(approach, n_polygons, vertices) %>%
   summarise(
     n = dplyr::n(),
+    query_executions = paste(sort(unique(query_executions)), collapse = "/"),
+    mean_wall_ms = mean(wall_ms, na.rm = TRUE),
+    mean_total_wall_delta_ms = mean(total_wall_delta_ms, na.rm = TRUE),
+    decode_runtime = paste(unique(decode_runtime), collapse = ","),
+    render_consumes_r_decode = all(render_consumes_r_decode),
     mean_query_or_export_ms = mean(query_or_export_ms, na.rm = TRUE),
     mean_transport_ms = mean(transport_ms, na.rm = TRUE),
     mean_decode_ms = mean(decode_ms, na.rm = TRUE),
@@ -1241,3 +1373,14 @@ cat(" - ", raw_path, "\n", sep = "")
 cat(" - ", summary_path, "\n", sep = "")
 cat(" - ", speedup_path, "\n", sep = "")
 cat(" - ", si_path, "\n", sep = "")
+
+query_counter_stop()
+write_run_manifest(
+  out_dir, run_status, "benchmark_geometry_4paths_breakdown.R",
+  extra = list(
+    replicates = replicates,
+    n_polygons = n_polygons,
+    vertices = vertices,
+    browser_first_frame = browser_first_frame
+  )
+)

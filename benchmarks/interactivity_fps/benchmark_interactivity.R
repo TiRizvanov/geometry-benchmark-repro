@@ -102,7 +102,9 @@ build_rdeckgl <- function(df) {
     layers = list(list(
       "@@type" = "ScatterplotLayer",
       id = "points",
-      data = "points",
+      # A bare table name is not a data node rDeckgl resolves: deck.gl treats the
+      # string as a URL and the layer renders zero rows (POINT-01/NEW-01).
+      data = list(type = "duckdb", query = "SELECT x, y FROM points"),
       getPosition = "@@=[x, y, 0]",
       getRadius = 2,
       radiusUnits = "pixels",

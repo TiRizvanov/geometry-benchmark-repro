@@ -1,0 +1,17 @@
+107f554b8311552239b5cc4d6f2ab9a76a3d62eab588943cafe924cca1cec23f  https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.30.0/dist/duckdb-browser-eh.worker.js
+2d33317a5b5055fc4d2f7757cef8bac12d36d986cf7cbd55f8198e45c6806ee1  https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.33.1-dev45.0/dist/duckdb-eh.wasm
+56573a489c417ac2c6931340b1f04bd76573189068309d0b946eebec66280740  https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.33.1-dev45.0/dist/duckdb-browser-eh.worker.js
+5c11d89272279142ddc69be39d35a4f9b290f859ca1e78a0c41691fc62a87bd5  https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.30.0/dist/duckdb-eh.wasm
+d30aaf12dccfec73156ad72b5db4334fbfcbe8718804e201b8a3ac59053e64ee  https://cdn.jsdelivr.net/npm/parquet-wasm@0.6.0/esm/parquet_wasm_bg.wasm
+db9d7b2acf2f411ab0eacca515b5f551b4fe5dfda656c88df810a27c8612f171  https://cdn.jsdelivr.net/npm/parquet-wasm@0.6.0/esm/parquet_wasm.js
+bcd4d140b2e5136bf35faf00fb70c7777385163066f7893c7af5b4aa4fd1f78a  https://esm.sh/react-dom@18.2.0/client?dev
+f0d1e189c5dde858d47d3fad6f0efcda45699d8a48b1e9488ebf988be583a3c2  https://esm.sh/react-dom@18.2.0/es2022/client.development.mjs
+98b1d2ae2f5f62b3b67b4383e17b74e17d04b8db391571c0caad0ffc8e699175  https://esm.sh/react-dom@18.2.0/es2022/react-dom.development.mjs
+fe22ee5ec95c7715922db340c36d52f6000d9c64fd80388185579942cbaab991  https://esm.sh/react-dom@18.2.0?dev
+b18e6f021ece10b3f5227990bdaf34c0bddc2aa0d5b5ae3ee61be7af04d8ac9d  https://esm.sh/react@18.2.0/es2022/react.development.mjs
+220bed27db8a447e61c6cdc4f58864d08725301ff435e271998d889e80e1837c  https://esm.sh/react@18.2.0?dev
+d2774b8598bb56ab84ef529ee2dcd2b3a0995865c1b9c2202d103745298dd05f  https://esm.sh/scheduler@%5E0.23.0?target=es2022&dev
+21881c9675655b1753d27334ead38c440d3f896afccc742bbbfeef20e398ea97  https://esm.sh/scheduler@0.23.2/es2022/scheduler.development.mjs
+68a31e96b097c6752ac6421baeefb146b17385561bbbc1b6e86eda441680e181  https://unpkg.com/dynamic-importmap@0.1.0/dist/index.js
+2f0a78fda99ab9b9bfbeecca8ad99260a11e6c838c8251f7e3af9314f3e597f5  https://unpkg.com/vitessce@3.4.6/dist/index-1224c943.js
+4b0ba7744edbe20373c356fcd4f2955ce06389368f2c57800946dffa418ea641  https://unpkg.com/vitessce@3.4.6/dist/index.min.js

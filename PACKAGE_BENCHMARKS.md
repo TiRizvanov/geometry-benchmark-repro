@@ -26,9 +26,9 @@ sets before 2026-09-20 measured them. What the releases add:
 - rMosaic 0.2.0: faster row conversion, and `mosaic(con = )` queries an existing
   DuckDB connection in place; SQL-string data elements; the same export ladder
   for WASM file transport.
-- dbVisuals 0.1.0.9003 (viewer bundle 0.2.10) is not on CRAN; it is installed
-  from the local source checkout by `benchmarks/setup_dbvisuals_source.R`,
-  which records the SHA-256 of every source file (DESCRIPTION, NAMESPACE, `R/`,
+- dbVisuals 0.1.0 was benchmarked before its CRAN release. The installer
+  `benchmarks/setup_dbvisuals_source.R` uses a local checkout and
+  records the SHA-256 of every source file (DESCRIPTION, NAMESPACE, `R/`,
   `inst/htmlwidgets/`) in
   `.benchmark-library/dbVisuals-source-identity.json`. `mosaic_gl(data_transport
   = "file", data_dir = )` streams `mgl_data(type = "duckdb", format = "arrow")`
@@ -86,19 +86,8 @@ The lockfile supplies the remaining R dependencies; the explicit installer selec
 the measured releases. Historical patch installers remain only for earlier runs.
 Do not relabel a run or silently change packages during it.
 
-Use dbVisuals source revision `623041f2f652cd9162570b14f02c8b59ab6beb79` to
-reproduce the 20 September run set. Its `mosaic_gl()` widget is the measured
-`dbvisuals` series, not SQLRooms Canvas. Set `DBVISUALS_SOURCE` to that checkout's
-`r-package` directory. The repository remains private pending author approval.
-
-Run sets from October 2026 on use dbVisuals 0.1.0 (viewer bundle 0.2.12,
-branch `fix/linked-map-mask-2026-10`, to be tagged before the run). It sends a
-linked selection to a scatter panel as one byte per row computed by
-DuckDB-WASM, where 0.1.0.9003 fetched every selected key and tested each row
-against a set of strings; with 0.1.0.9003 the linked histogram waited behind
-that work (1.4–2.9 s at 20,000 points in the WSL smoke test, against 50–100 ms
-without the map). Note that the default branch, `main`, no longer contains
-`mosaic_gl()`; install from the tag.
+For the paper, use benchmark commit `a7f9170` and set `DBVISUALS_SOURCE` to
+[`r-package` at dbVisuals commit `7f6eb52`](https://github.com/dbverse-org/dbVisuals/tree/7f6eb52d832b13e75e1bff54a9f78c2cdf210067/r-package).
 
 Use Linux-native R, Node and Chromium for WSL2 correctness checks. Optional
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` overrides the pinned default browser;
@@ -197,16 +186,16 @@ owned process group's physical footprint and is not an OS-enforced quota):
   `rmosaic_wasm`, `rmosaic_native` (Shiny app, R DuckDB on a writable copy of
   the file, since Mosaic's crossfilter index creates tables) and
   `shiny_ggplot` (server re-aggregates and redraws PNGs; capped at 5M).
-  `measure_linked_selection.mjs` drags 8 brushes per page and reports, per
-  brush, the time from the last pointer move to the first frame showing the
-  final linked state (decided after 1.5 s of quiet). Each count is checked
-  against DuckDB using the page's own selection predicate (the Mosaic in
-  rMosaic selects whole bins under an interval brush; the one in dbVisuals
-  selects the raw interval); a Mosaic histogram must lie between the counts
+  `measure_linked_selection.mjs` times 8 brushes per page from the last
+  pointer move to the last update, identified after 1.5 s of quiet.
+  The paper excludes `shiny_ggplot` because some drags recorded intermediate selections.
+  Each count is checked against DuckDB using the page's own selection predicate:
+  rMosaic selects whole bins under an interval brush; dbVisuals
+  selects the raw interval. A Mosaic histogram must lie between the counts
   with each brush edge moved two pixels inward and outward, maps and the Shiny
   baseline must match exactly. The first brush per page also builds Mosaic's
   index and is reported separately.
-- vitessceR runs inside the point stages as backend `vitessce`; its cap is
+- vitessceR reads CSV exported by DuckDB. Its cap is
   `VITESSCE_CAP` (default 5,000,000; Vitessce parses its CSV as one string,
   which V8 limits to about 512 MB).
 
@@ -288,8 +277,5 @@ usable render-time observations and are not part of the final estimates.
 Historical `*_4paths*`, self-contained export and FPS scripts/results retain
 their old meanings; the manuscript does not combine them with these runs.
 
-The paper mirrors the validated output directories under
-`outputs/package_benchmarks/{geometry,geometry_static,points,points_5m,payload,memory}`
-(plus `points_large` when present). Copy all files listed in each manifest plus
-the manifest itself, preserving their bytes. Then follow the paper README to
-generate the numeric macros, figure and PDF.
+The paper stores all eight stages under `outputs/package_benchmarks/`.
+Copy each manifest and its listed files unchanged.
